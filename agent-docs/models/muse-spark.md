@@ -108,7 +108,7 @@ At EP2 a rank's 269.9 GiB is more than one B300's total memory as torch reports 
 | Steps | Loss 0.91 at step 1 and 0.87 at step 10. 563 attended tokens/s per GPU over steps 2 to 10 without step 8, which held the save. 134,086,656 trainable parameters |
 | Banks | Each rank's 360 bank buffers (101.25 GiB) had the same checksums after training as before |
 
-The bf16 recipe's 1,020 to 1,030 tokens/s per GPU ran at EP8 on eight GPUs and other rows, so it is no baseline for this rate. The fused kernel takes 6.50 ms to dequantize one layer's 64 local experts on a B300. Over 60 packed layers, 8 micro-batches and three passes (forward, recompute, backward) that comes to about 9 s of a 19 s step, by arithmetic, not a profile.
+The bf16 recipe's 1,020 to 1,030 tokens/s per GPU ran at EP8 on eight GPUs and other rows, so it is no baseline for this rate. The fused kernel takes 1.80 ms to dequantize one layer's 64 local experts on a B300 (0.92 ms at 32). The 19 s step was timed with an earlier kernel that took 6.50 ms per layer, and the step has not been re-measured with this one.
 
 **Resume.** The step-7 checkpoint holds the adapter, four optimizer shards, the scheduler and each rank's RNG (797 MB, no bank). A run resumed from it repeated step 8's 32 micro-batch losses bit for bit, but not its gradient norm (0.8133 against 0.8181). The backward on the release does not repeat bit for bit from run to run: a second run from scratch matched the first one's losses through step 2 and already differed at step 1's gradient norm (0.6889 against 0.6885). With `full_determinism: true`, two runs from scratch matched each other's losses and gradient norms over all 10 steps, at the same step time.
 

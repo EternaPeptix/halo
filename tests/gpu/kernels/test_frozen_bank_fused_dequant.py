@@ -25,6 +25,22 @@ SHAPES = ((4608, 4608), (4608, 2304))
 ODD_ROWS_SHAPE = (3, 256)
 # Muse Spark's: gate/up [2M, H_moe] with one global scale per half, down [H_moe, M], at 4096 each; (N, K, groups).
 SPARK_SHAPES = ((8192, 4096, 2), (4096, 4096, 1))
+# Structure edges of the row-tiled kernel, (experts, rows, K, row groups): one row, row counts off the tile, K at a
+# single chunk, at 3, 5 and 6 chunks, at 9 chunks (2304), at 16 (4096, 8 per program), at 13 (3328, a prime count, 1 per program) and at 18.
+EDGE_BANKS = (
+    (1, 1, 256, 1),
+    (1, 1, 4608, 1),
+    (2, 9, 768, 1),
+    (3, 5, 1280, 1),
+    (2, 7, 1536, 1),
+    (3, 5, 2304, 1),
+    (5, 3, 256, 1),
+    (2, 7, 4096, 1),
+    (3, 2, 3328, 1),
+    (1, 33, 2304, 1),
+    (3, 6, 4608, 2),
+    (2, 130, 2304, 1),
+)
 # Local experts of the release's 256 at EP8 and EP4.
 SPARK_LOCAL_EXPERTS = (32, 64)
 
@@ -135,6 +151,43 @@ def check_per_half_global_bitwise() -> None:
         log(f"  nvfp4 [{n}, {k}] x {groups} global groups: bit-identical to eager")
 
 
+def check_edge_banks() -> None:
+    """Banks of uniformly random bytes (every e2m1 pair, fp8 value and NaN, e8m0 code) at the :data:`EDGE_BANKS`
+    shapes, an NVFP4 global of 0, inf, NaN, the largest and smallest floats among them, whole and per expert."""
+    generator = torch.Generator(device=DEV).manual_seed(6)
+    special = torch.tensor([0.0, float("inf"), float("nan"), 3.4e38, 1e-45, 1e-30, -2.5, 1.0], device=DEV)
+    for experts, n, k, groups in EDGE_BANKS:
+        for quant_format in ("nvfp4", "mxfp8"):
+            block = FORMAT_BLOCK_SIZE[quant_format]
+            if quant_format == "nvfp4":
+                data = torch.randint(0, 256, (experts, n, k // 2), dtype=torch.uint8, device=DEV, generator=generator)
+                scales = torch.randint(
+                    0, 256, (experts, n, k // block), dtype=torch.uint8, device=DEV, generator=generator
+                )
+                scales = scales.view(torch.float8_e4m3fn)
+                pick = torch.randint(0, len(special), (experts, groups), device=DEV, generator=generator)
+                global_scale = special[pick].reshape(experts, groups) if groups > 1 else special[pick[:, 0]]
+            else:
+                data = torch.randint(0, 256, (experts, n, k), dtype=torch.uint8, device=DEV, generator=generator)
+                data = data.view(torch.float8_e4m3fn)
+                scales = torch.randint(
+                    0, 256, (experts, n, k // block), dtype=torch.uint8, device=DEV, generator=generator
+                )
+                global_scale = None
+            bank = FrozenExpertBank(quant_format, data, scales, global_scale)
+            for start, end in ((0, experts), (experts - 1, experts)):
+                fused = bank.dequantize_linear(start, end)
+                eager = _eager(
+                    data[start:end],
+                    scales[start:end],
+                    None if global_scale is None else global_scale[start:end],
+                    quant_format,
+                )
+                differing = _bitwise_difference(fused, eager)
+                assert differing == 0, f"{quant_format} E={experts} [{n}, {k}] x {groups}: {differing} bits differ"
+        log(f"  E={experts} [{n}, {k}] x {groups} groups: both formats bit-identical to eager on random bytes")
+
+
 def _compiled_binaries() -> int:
     device = torch.cuda.current_device()
     return sum(len(kernel.device_caches[device][0]) for kernel in (_nvfp4_bank_kernel, _mxfp8_bank_kernel))
@@ -166,6 +219,17 @@ def check_warm_up_leaves_no_compile() -> None:
     after = _compiled_binaries()
     log(f"  [warm-up] {warmed} binaries, {after} after every bank and one-expert slice")
     assert after == warmed, f"{after - warmed} binaries compiled after the warm-up"
+    # The total row count is an integer argument Triton would specialise on: 1, a multiple of 16, or neither.
+    for quant_format in ("nvfp4", "mxfp8"):
+        for _, k in (*SHAPES, ODD_ROWS_SHAPE):
+            data, scales, global_scale = _bank(quant_format, 1, 48, k, generator)
+            for rows in (1, 16, 7, 48, 33):
+                FrozenExpertBank(
+                    quant_format, data[:, :rows].contiguous(), scales[:, :rows].contiguous(), global_scale
+                ).dequantize_linear()
+    moved = _compiled_binaries()
+    log(f"  [warm-up] {moved} binaries after banks of 1, 7, 16, 33 and 48 total rows at each warmed K")
+    assert moved == warmed, f"{moved - warmed} binaries compiled when the total row count changed class"
 
 
 def check_speed() -> None:
@@ -232,6 +296,7 @@ def run(ctx) -> dict:
     record_check(checks, "bitwise", check_bitwise)
     record_check(checks, "bank_slices", check_bank_slices)
     record_check(checks, "per_half_global_bitwise", check_per_half_global_bitwise)
+    record_check(checks, "edge_banks", check_edge_banks)
     record_check(checks, "warm_up_leaves_no_compile", check_warm_up_leaves_no_compile)
     record_check(checks, "speed", check_speed)
     record_check(checks, "spark_speed", lambda: check_spark_speed(metrics))

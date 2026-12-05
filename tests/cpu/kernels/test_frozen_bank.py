@@ -209,6 +209,13 @@ def test_the_fused_launcher_refuses_a_bank_its_predicate_rejects(in_features):
         dequantize_bank_triton(bank.data, bank.scales, bank.global_scale, "nvfp4")
 
 
+def test_the_fused_launcher_refuses_nvfp4_data_that_is_not_uint8():
+    """An int8 view of the nibble pairs sign-extends ``packed >> 4``: the launcher names ``data`` and its dtype."""
+    bank = _random_nvfp4_bank(experts=2, n=2, k=FUSED_DEQUANT_BLOCK)
+    with pytest.raises(ValueError, match=r"NVFP4 `data` as torch.uint8.*torch.int8"):
+        dequantize_bank_triton(bank.data.view(torch.int8), bank.scales, bank.global_scale, "nvfp4")
+
+
 def _random_per_half_nvfp4_bank(experts: int, n: int, k: int) -> FrozenExpertBank:
     return _random_nvfp4_bank(experts, n, k, groups=2)
 
@@ -284,6 +291,8 @@ def test_the_warm_up_launches_one_expert_per_format_and_width(fused_launches):
         (dequant_triton._mxfp8_bank_kernel, "scales_ptr", "do_not_specialize_on_alignment"),
         (dequant_triton._nvfp4_bank_kernel, "global_ptr", "do_not_specialize_on_alignment"),
         (dequant_triton._nvfp4_bank_kernel, "rows_per_scale", "do_not_specialize"),
+        (dequant_triton._nvfp4_bank_kernel, "total_rows", "do_not_specialize"),
+        (dequant_triton._mxfp8_bank_kernel, "total_rows", "do_not_specialize"),
     ),
 )
 def test_a_one_expert_slice_runs_the_binary_its_bank_warmed(kernel, argument, setting):
