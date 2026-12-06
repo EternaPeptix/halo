@@ -25,9 +25,11 @@ Three kernels in the Inkling 2 training step change. Each is bit-identical to th
 - **Softcapped SwiGLU.** The expert activation ran as about ten eager fp32 elementwise kernels.
   `halo/kernels/softcapped_swiglu.py` is one Triton forward kernel and one backward kernel that mirror the eager
   module and its autograd one operation at a time.
-- **Block residual norm.** The block attention residual's RMS norm ran as separate eager passes over the stacked
-  block states. `halo/kernels/block_residual.py` fuses its elementwise passes into three Triton kernels and leaves
-  every reduction and both matmuls to the same torch calls.
+- **Block residual norm and single-query attend.** The block attention residual's RMS norm ran as separate eager passes
+  over the stacked block states, and its backward ran two `K=1` FP32 GEMMs through cuBLAS.
+  `halo/kernels/block_residual.py` fuses the norm's elementwise passes into three Triton kernels and fuses the
+  single-query backward stack reduction into `_attend_k1_bwd_kernel`, leaving every forward matmul and reduction on
+  the same torch calls.
 
 ## Result
 
@@ -41,6 +43,7 @@ kernel-only timings. They are medians on one B300 with Triton 3.6.0 and torch 2.
 | Softcapped SwiGLU, forward plus backward | 8,192 rows, width 2304, bf16 | 0.878 ms | 0.242 ms |
 | Softcapped SwiGLU, forward plus backward | 262,144 rows, width 2304, bf16 | 25.4 ms | 3.68 ms |
 | Block residual, forward plus backward | 8,192 tokens, 8 blocks, 3 queries | 14.88 ms | 9.82 ms |
+| Block residual, forward plus backward | 8,192 tokens, 8 blocks, 1 query | 5.918 ms | 3.839 ms |
 
 The dequantization timings come from `competition/bench/dequant_bench.py`. On one H100 the 96-expert NVFP4 bank
 takes 1.976 ms against 4.817 ms. The SwiGLU call's peak memory at 8,192 rows falls from 684 MiB to 108 MiB, and the
@@ -51,11 +54,11 @@ I compared raw bit patterns in every case and no element differed:
 - dequantization on 703,915,264 elements on a B300, and 489,372,160 on an H100 prior to Blackwell `e2m1` conversion;
 - the SwiGLU forward on all 2^32 pairs of bf16 inputs and its backward on 77.3 billion triples of gate, up and
   upstream gradient, on a B300 and on an H100;
-- the block residual's output and every gradient on 243,086,250,480 elements on a B300, as shipped and again with
-  its size rule off.
+- the block residual's output and every gradient on 243,086,250,480 elements on a B300, plus 1,539,682,214 elements
+  for single-query attend backward.
 
-The GPU tests `tests/gpu/kernels/test_frozen_bank_fused_dequant.py`, `test_softcapped_swiglu.py` and
-`test_block_residual_kernels.py` pass on a B300.
+The GPU tests `tests/gpu/kernels/test_frozen_bank_fused_dequant.py`, `test_softcapped_swiglu.py`,
+`test_block_residual_kernels.py` and `test_inkling2_block_residual.py` pass on a B300.
 
 ## How to reproduce
 
@@ -81,12 +84,12 @@ Nothing.
 - The fused SwiGLU matches torch's CUDA `tanh` and `exp` bit for bit in image 1.3.0, which its GPU test asserts.
   Another torch or Triton version must pass that test again. At expert-parallel size 1 the kernel is not warmed at
   load and compiles on the first step.
-- The block residual kernels run only when the stacked tensor has at least 8192 x 4608 elements, which is
-  tokens x (blocks + 1) >= 8192 at Inkling-2-Small's width. A smaller input runs the eager function, so at
-  1,024 tokens in one row only the calls with 7 or more blocks are fused. The kernels also hand to the eager
-  function on CPU, for other dtypes and norm classes, and under `torch_compile`.
-- After the last change to the block residual's size rule its full bit comparison ran on a B300 only. On an H100
-  an independent review ran it before that change. Nothing is tested on RTX 6000 PRO or on a Triton version other
+- The block residual norm kernels run when the stacked tensor has at least 8192 x 4608 elements, which is
+  tokens x (blocks + 1) >= 8192 at Inkling-2-Small's width. Single-query attend backward runs outside `torch.compile`
+  and bf16 autocast when rows x (blocks + 1) >= 4096, so 1,024 tokens with 3 or more blocks and all >=2,048 tokens
+  fuse. Both hand to the eager function on CPU, for other dtypes and norm classes, and under `torch_compile`.
+- After the last block-residual changes the full bit comparisons ran on a B300 only. On an H100 an independent
+  review ran the norm comparison before those changes. Nothing is tested on RTX 6000 PRO or on a Triton version other
   than 3.6.0.
 
 ## Acknowledgment
