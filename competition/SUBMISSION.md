@@ -20,7 +20,8 @@ Three kernels in the Inkling 2 training step change. Each is bit-identical to th
 - **Frozen-bank dequantization.** Halo decodes each frozen NVFP4 or MXFP8 expert bank to bf16 before every expert
   matmul: in the forward pass, when gradient checkpointing recomputes it, and in the backward pass. The fused kernel
   in `halo/kernels/lowp/dequant_triton.py` launched one Triton program per row and 256 columns. Each program now
-  decodes 4 rows and up to 9 chunks of 256 columns in a loop on 2 warps.
+  widens loads to 512 columns where `K` divides 512 and decodes NVFP4 nibble pairs on Blackwell (`sm >= 10`) via
+  `cvt.rn.f16x2.e2m1x2`.
 - **Softcapped SwiGLU.** The expert activation ran as about ten eager fp32 elementwise kernels.
   `halo/kernels/softcapped_swiglu.py` is one Triton forward kernel and one backward kernel that mirror the eager
   module and its autograd one operation at a time.
@@ -35,8 +36,8 @@ kernel-only timings. They are medians on one B300 with Triton 3.6.0 and torch 2.
 
 | Kernel | Case | Existing path | This branch |
 |---|---|---|---|
-| Dequantization | 96 experts `[4608, 4608]`, NVFP4 | 4.115 ms | 1.166 ms |
-| Dequantization | 96 experts `[4608, 4608]`, MXFP8 | 4.113 ms | 0.959 ms |
+| Dequantization | 96 experts `[4608, 4608]`, NVFP4 | 4.115 ms | 0.818 ms |
+| Dequantization | 96 experts `[4608, 4608]`, MXFP8 | 4.113 ms | 0.949 ms |
 | Softcapped SwiGLU, forward plus backward | 8,192 rows, width 2304, bf16 | 0.878 ms | 0.242 ms |
 | Softcapped SwiGLU, forward plus backward | 262,144 rows, width 2304, bf16 | 25.4 ms | 3.68 ms |
 | Block residual, forward plus backward | 8,192 tokens, 8 blocks, 3 queries | 14.88 ms | 9.82 ms |
@@ -47,7 +48,7 @@ block residual call's peak above its inputs from 8.02 GiB to 5.49 GiB.
 
 I compared raw bit patterns in every case and no element differed:
 
-- dequantization on 489,372,160 elements, on a B300 and on an H100;
+- dequantization on 703,915,264 elements on a B300, and 489,372,160 on an H100 prior to Blackwell `e2m1` conversion;
 - the SwiGLU forward on all 2^32 pairs of bf16 inputs and its backward on 77.3 billion triples of gate, up and
   upstream gradient, on a B300 and on an H100;
 - the block residual's output and every gradient on 243,086,250,480 elements on a B300, as shipped and again with
