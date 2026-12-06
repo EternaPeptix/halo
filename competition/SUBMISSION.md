@@ -46,8 +46,9 @@ Eight changes in the Inkling 2 training step land here. Each is bit-identical to
   `Inkling2Loop` L2 clip modules: `D=16` runs in a single Triton pass while `D=128` keeps PyTorch's norm and
   scale-dot reductions for bit-identical rounding.
 - **Short-convolution fusion:** `halo/kernels/short_conv_ops.py` fuses 4-tap `DynamicShortConvolution` from 512K
-  elements up using ATen's pairwise reduction order and fuses `ShortConvolution` post-conv residual scaling from 64M
-  elements up while leaving `causal_conv1d_fn` unchanged.
+  elements up using ATen's pairwise reduction order, fuses `ShortConvolution` pre/post cast and residual scaling
+  around `causal_conv1d_fn`'s CUDA kernels using cached `CompiledKernel` handles (`short_conv_residual`, from 32M
+  elements up with gradients enabled and 1M without gradients), and runs `conv_residual_scale` from 16M elements up.
 
 ## Result
 
@@ -83,6 +84,8 @@ This section also holds kernel-only medians on one B300 with Triton 3.6.0 and to
 | Per-head L2 clip, forward plus backward | 8,192 tokens (`L2Clip` / `Scaled` / `LogScaled`) | 1x (1,063.5 MiB) | 2.85x / 1.87x / 1.28x (483.0 MiB) |
 | Dynamic short convolution, forward plus backward | 6x4096, width 1024, bf16 | 3.741 ms | 0.834 ms |
 | Post-conv residual scale, forward plus backward | 6x4096, width 4608, bf16 | 1.010 ms | 0.591 ms |
+| Short-convolution residual, no-grad | 6x4096, width 4608, bf16 | 0.896 ms | 0.477 ms |
+| Short-convolution residual, forward plus backward | 6x4096, width 4608, bf16 | 1.937 ms | 1.192 ms |
 
 The dequantization timings come from `competition/bench/dequant_bench.py`. On one H100 the 96-expert NVFP4 bank
 takes 1.976 ms against 4.817 ms. The SwiGLU call's peak memory at 8,192 rows falls from 684 MiB to 108 MiB, the block
@@ -106,13 +109,15 @@ I compared raw bit patterns in every case and no element differed:
 - sigmoid output gate outputs and gradients across `bf16` and `fp32` on 88,080,384 elements on a B300;
 - per-head L2 clip outputs and gradients across all six `Inkling2` and `Inkling2Loop` classes on 115,451,904 elements
   on a B300;
-- short-convolution kernels and unpatched module parity on 1,047,339,008 elements on a B300.
+- short-convolution kernels, unpatched module parity on 1,047,339,008 elements, and `Inkling2ShortConvolution`
+  `short_conv_residual` across contiguous and non-contiguous cases on 714,477,392 elements on a B300.
 
-All nine GPU test suites pass on a B300: `tests/gpu/models/test_inkling2_relative_flex.py` (`8/8`) passes on EXP-11
-(`429b0707`), `tests/gpu/kernels/test_block_residual_kernels.py` (`15/15`, wall ratios `0.356x..0.906x`) and
+All nine GPU test suites pass on a B300: `tests/gpu/kernels/test_short_conv_ops.py` (`4/4`) passes on EXP-12
+(`63b83238`), `tests/gpu/models/test_inkling2_relative_flex.py` (`8/8`) passes on EXP-11 (`429b0707`),
+`tests/gpu/kernels/test_block_residual_kernels.py` (`15/15`, wall ratios `0.356x..0.906x`) and
 `tests/gpu/models/test_inkling2_block_residual.py` (`2/2`) pass after EXP-08b restored `8192 * 4608`, while
-`test_frozen_bank_fused_dequant.py`, `test_softcapped_swiglu.py`, `test_logit_softcap.py`, `test_sigmoid_gate.py`,
-`test_l2_clip.py` and `test_short_conv_ops.py` passed at `1db84297`.
+`test_frozen_bank_fused_dequant.py`, `test_softcapped_swiglu.py`, `test_logit_softcap.py`, `test_sigmoid_gate.py`
+and `test_l2_clip.py` passed at `1db84297`.
 
 ## How to reproduce
 
@@ -154,8 +159,10 @@ Nothing.
   at width 4608), CPU tensors, other dtypes and `torch_compile` regions run PyTorch.
 - Per-head L2 clip fuses elementwise casts, scaling and clamping in Triton while keeping `D=128` norm and scale-dot
   reductions in PyTorch so reduction rounding does not change. CPU tensors, other dtypes and `torch_compile` regions run PyTorch.
-- Short-convolution fusion runs on CUDA from 512K elements up for 4-tap `DynamicShortConvolution` and from 64M elements
-  up for `ShortConvolution` post-conv scaling. Smaller shapes, CPU tensors, other dtypes and `torch_compile` regions run PyTorch.
+- Short-convolution fusion runs on CUDA from 512K elements up for 4-tap `DynamicShortConvolution`, from 32M
+  elements up in grad mode and 1M in `no_grad` mode for contiguous `ShortConvolution` inputs with `D % 8 == 0`
+  (`once_differentiable` backward), and from 16M elements up for `conv_residual_scale`. Transposed non-contiguous
+  inputs, smaller shapes, CPU tensors, other dtypes and `torch_compile` regions run PyTorch.
 - After the last changes the full bit comparisons ran on a B300 only. On an H100 independent reviews ran the
   earlier dequantization and block-residual norm comparisons before those changes. Nothing is tested on RTX 6000 PRO
   or on a Triton version other than 3.6.0.
