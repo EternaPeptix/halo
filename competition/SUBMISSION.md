@@ -15,7 +15,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Three kernels in the Inkling 2 training step change. Each is bit-identical to the path it replaces.
+Four changes in the Inkling 2 training step land here. Each is bit-identical to the path it replaces.
 
 - **Frozen-bank dequantization.** Halo decodes each frozen NVFP4 or MXFP8 expert bank to bf16 before every expert
   matmul: in the forward pass, when gradient checkpointing recomputes it, and in the backward pass. The fused kernel
@@ -30,6 +30,9 @@ Three kernels in the Inkling 2 training step change. Each is bit-identical to th
   `halo/kernels/block_residual.py` fuses the norm's elementwise passes into three Triton kernels and fuses the
   single-query backward stack reduction into `_attend_k1_bwd_kernel`, leaving every forward matmul and reduction on
   the same torch calls.
+- **Batched relative FlexAttention and layout kernels.** `halo/models/attention/inkling2_relative_flex.py` batches
+  FlexAttention and its `BlockMask` across rows instead of looping row by row. `halo/kernels/attention_layouts.py`
+  fuses packed 64-bit middle-axis transposes (`>= 24 MiB`) and sink scaling with output transpose (`>= 12M` elements).
 
 ## Result
 
@@ -44,6 +47,8 @@ kernel-only timings. They are medians on one B300 with Triton 3.6.0 and torch 2.
 | Softcapped SwiGLU, forward plus backward | 262,144 rows, width 2304, bf16 | 25.4 ms | 3.68 ms |
 | Block residual, forward plus backward | 8,192 tokens, 8 blocks, 3 queries | 14.88 ms | 9.82 ms |
 | Block residual, forward plus backward | 8,192 tokens, 8 blocks, 1 query | 5.918 ms | 3.839 ms |
+| Relative FlexAttention, forward plus backward | 16x1024 sliding window | 50.448 ms | 16.843 ms |
+| Relative FlexAttention, forward plus backward | 6x4096 full attention | 82.989 ms | 60.874 ms |
 
 The dequantization timings come from `competition/bench/dequant_bench.py`. On one H100 the 96-expert NVFP4 bank
 takes 1.976 ms against 4.817 ms. The SwiGLU call's peak memory at 8,192 rows falls from 684 MiB to 108 MiB, and the
@@ -55,10 +60,13 @@ I compared raw bit patterns in every case and no element differed:
 - the SwiGLU forward on all 2^32 pairs of bf16 inputs and its backward on 77.3 billion triples of gate, up and
   upstream gradient, on a B300 and on an H100;
 - the block residual's output and every gradient on 243,086,250,480 elements on a B300, plus 1,539,682,214 elements
-  for single-query attend backward.
+  for single-query attend backward;
+- layout and sink kernels on 662,855,552 elements and batched FlexAttention outputs and gradients on 2,216,006,144
+  elements on a B300.
 
 The GPU tests `tests/gpu/kernels/test_frozen_bank_fused_dequant.py`, `test_softcapped_swiglu.py`,
-`test_block_residual_kernels.py` and `test_inkling2_block_residual.py` pass on a B300.
+`test_block_residual_kernels.py`, `tests/gpu/models/test_inkling2_block_residual.py` and
+`test_inkling2_relative_flex.py` pass on a B300.
 
 ## How to reproduce
 
@@ -88,9 +96,11 @@ Nothing.
   tokens x (blocks + 1) >= 8192 at Inkling-2-Small's width. Single-query attend backward runs outside `torch.compile`
   and bf16 autocast when rows x (blocks + 1) >= 4096, so 1,024 tokens with 3 or more blocks and all >=2,048 tokens
   fuse. Both hand to the eager function on CPU, for other dtypes and norm classes, and under `torch_compile`.
-- After the last block-residual changes the full bit comparisons ran on a B300 only. On an H100 an independent
-  review ran the norm comparison before those changes. Nothing is tested on RTX 6000 PRO or on a Triton version other
-  than 3.6.0.
+- The layout transpose kernel runs on 4D middle-axis views from 24 MiB up, and fused sink scaling runs from 12M
+  elements up. Smaller shapes run PyTorch to avoid launch overhead.
+- After the last changes the full bit comparisons ran on a B300 only. On an H100 independent reviews ran the
+  earlier dequantization and block-residual norm comparisons before those changes. Nothing is tested on RTX 6000 PRO
+  or on a Triton version other than 3.6.0.
 
 ## Acknowledgment
 
