@@ -415,7 +415,8 @@ smaller with few, and the loop is never faster in the measured grid. Keep the de
 
 The expert GLU combine (SiLU, tanh-GELU, and the clamped SwiGLUs of GptOss, DeepSeek-V4, GLM-5 Next
 and Step-3.7) runs as a fused Triton kernel on every expert path (`halo/kernels/fused_glu.py`;
-`HALO_FUSED_GLU=0` forces the eager form). Liger is the default; `torch.compile` adds nothing
+`HALO_FUSED_GLU=0` forces the eager form), and Inkling 2's softcapped SwiGLU as its own kernel pair
+(`halo/kernels/softcapped_swiglu.py`). Liger is the default; `torch.compile` adds nothing
 measurable on top of it on EP MoE ([torch.compile](../optimization/torch-compile.md)).
 
 Whichever kernel a family resolves, a layer with a real dispatch group (`ep_size > 1`) traces it on
