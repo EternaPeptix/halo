@@ -434,7 +434,7 @@ def check_size_rule_bits():
     """On both sides of the grad and no-grad thresholds the function's outputs and gradients are the eager function's,
     by bits, with and without gradients, and the kernels run exactly from each threshold up."""
     with _real_threshold():
-        assert DEFAULT_THRESHOLD == 6144 * HIDDEN
+        assert DEFAULT_THRESHOLD == 8192 * HIDDEN
         assert DEFAULT_NO_GRAD_THRESHOLD == 4096 * HIDDEN
         for blocks in (1, 3, 8):
             for recording, threshold in ((True, DEFAULT_THRESHOLD), (False, DEFAULT_NO_GRAD_THRESHOLD)):

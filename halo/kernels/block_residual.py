@@ -17,10 +17,10 @@ BLOCK = 1024
 NUM_WARPS = 4
 _FLOATS = (torch.float32, torch.bfloat16)
 # Below these stacked element counts (at width 4608), the eager function runs: with gradients enabled, fused norm +
-# backward beats eager across every query/block shape from ``6144 * 4608`` up; without gradients (or when neither
-# input requires grad), the direct in-place ``no_grad`` path skips ``Function.apply`` and ``empty_like`` and beats
-# eager from ``4096 * 4608`` up. Both paths are bit-identical.
-MIN_STACKED_ELEMENTS = 6144 * 4608
+# backward reliably beats eager across every query/block shape from ``8192 * 4608`` up; without gradients (or when
+# neither input requires grad), the direct in-place ``no_grad`` path skips ``Function.apply`` and ``empty_like`` and
+# beats eager from ``4096 * 4608`` up. Both paths are bit-identical.
+MIN_STACKED_ELEMENTS = 8192 * 4608
 MIN_NO_GRAD_STACKED_ELEMENTS = 4096 * 4608
 # Below this many token-state rows (``rows * (nb + 1) < 4096``, e.g. 1,024 tokens with 1-2 finished blocks) the
 # fused single-query backward launch does not beat two small PyTorch calls in wall time, so ``supports_single_query_attend``
