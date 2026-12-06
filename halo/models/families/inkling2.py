@@ -14,7 +14,7 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
-from halo.kernels import block_residual, logit_softcap
+from halo.kernels import block_residual, logit_softcap, sigmoid_gate
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -37,6 +37,10 @@ _BLOCK_RESIDUAL_CLASSES = (
     inkling2_loop_modeling.Inkling2LoopBlockAttentionResidual,
 )
 _SOFTCAP_CLASSES = (inkling2_modeling.Inkling2Softcap, inkling2_loop_modeling.Inkling2LoopSoftcap)
+_GATE_CLASSES = (
+    inkling2_modeling.Inkling2GatedOutputProjection,
+    inkling2_loop_modeling.Inkling2LoopGatedOutputProjection,
+)
 
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
 # whether a row restarts.
@@ -92,6 +96,11 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     else:
         stacked_states = self.norm(torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float())
     return _attend(self, stacked_states)
+
+
+def _gated_output_projection_forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Fused ``(attn_output.float() * sigmoid(gate_proj(hidden_states).float())).to(attn_output.dtype)``."""
+    return self.linear(sigmoid_gate.sigmoid_gate(attn_output, self.gate_proj(hidden_states)))
 
 
 def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
@@ -346,10 +355,16 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "_block_attention_residual_forward",
     )
     verify_upstream_parameters(cls("Softcap").forward, ("self", "hidden_states"), "_softcap_forward")
+    verify_upstream_parameters(
+        cls("GatedOutputProjection").forward,
+        ("self", "attn_output", "hidden_states"),
+        "_gated_output_projection_forward",
+    )
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
     patch_layer_forward(cls("Softcap"), _softcap_forward)
+    patch_layer_forward(cls("GatedOutputProjection"), _gated_output_projection_forward)
     patch_layer_forward(
         cls("RelativePositionBias"), _relative_position_bias_forward(upstream["relative_position_bias"])
     )
@@ -388,10 +403,25 @@ def _warm_logit_softcap_kernels(model: nn.Module) -> None:
         logit_softcap.warm_logit_softcap_kernels(device)
 
 
+def _warm_sigmoid_gate_kernels(model: nn.Module) -> None:
+    """Compile the sigmoid-gate kernels at bf16 and fp32 for every CUDA device carrying gated output projections."""
+    devices = {
+        param.device
+        for module in model.modules()
+        if isinstance(module, _GATE_CLASSES)
+        for param in module.parameters()
+        if param.is_cuda
+    }
+    for device in sorted(devices, key=str):
+        for dtype in (torch.bfloat16, torch.float32):
+            sigmoid_gate.warm_sigmoid_gate_kernels(device, dtype)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     register_kernel_warmup(_warm_block_residual_kernels)
     register_kernel_warmup(_warm_logit_softcap_kernels)
+    register_kernel_warmup(_warm_sigmoid_gate_kernels)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
