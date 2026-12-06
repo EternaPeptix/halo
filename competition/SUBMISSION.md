@@ -15,7 +15,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Five changes in the Inkling 2 training step land here. Each is bit-identical to the path it replaces.
+Six changes in the Inkling 2 training step land here. Each is bit-identical to the path it replaces.
 
 - **Frozen-bank dequantization:** Halo decodes each frozen NVFP4 or MXFP8 expert bank to bf16 before every expert
   matmul: in the forward pass, when gradient checkpointing recomputes it, and in the backward pass. The fused kernel
@@ -36,6 +36,9 @@ Five changes in the Inkling 2 training step land here. Each is bit-identical to 
 - **Fused logit softcap:** `halo/kernels/logit_softcap.py` fuses `tanh(x / softcap) * softcap` and its backward across
   `fp32`, `bf16` and `fp16` (`>= 32M` elements) via a shared `HeadTransform` in `halo/models/head_transform.py`,
   saving only the input tensor instead of holding intermediate `tanh` and scaled tensors across the vocabulary.
+- **Attention output sigmoid gate:** `halo/kernels/sigmoid_gate.py` fuses `(x.float() * sigmoid(gate.float())).to(x.dtype)`
+  and its backward across `bf16` and `fp32` (`>= 16M` elements) for `Inkling2GatedOutputProjection` and
+  `Inkling2LoopGatedOutputProjection`, saving only uncast inputs.
 
 ## Result
 
@@ -54,11 +57,14 @@ kernel-only timings. They are medians on one B300 with Triton 3.6.0 and torch 2.
 | Relative FlexAttention, forward plus backward | 6x4096 full attention | 82.989 ms | 60.874 ms |
 | Logit softcap, forward plus backward | 8,192 x 200,058, fp32 | 12.238 ms | 4.850 ms |
 | Logit softcap, forward plus backward | 16,384 x 200,058, fp32 | 24.617 ms | 9.715 ms |
+| Sigmoid output gate, forward plus backward | 8,192 x 4608, bf16 | 1x (1,344 MiB) | 2.90x faster (576 MiB) |
+| Sigmoid output gate, forward plus backward | 16,384 x 4608, bf16 | 1x (2,688 MiB) | 3.29x faster (1,152 MiB) |
 
 The dequantization timings come from `competition/bench/dequant_bench.py`. On one H100 the 96-expert NVFP4 bank
 takes 1.976 ms against 4.817 ms. The SwiGLU call's peak memory at 8,192 rows falls from 684 MiB to 108 MiB, the block
-residual call's peak above its inputs from 8.02 GiB to 5.49 GiB, and the logit softcap call's peak memory from
-36.63 GiB to 24.42 GiB at 8,192 rows (73.27 GiB to 48.84 GiB at 16,384 rows).
+residual call's peak above its inputs from 8.02 GiB to 5.49 GiB, the logit softcap call's peak memory from 36.63 GiB
+to 24.42 GiB at 8,192 rows (73.27 GiB to 48.84 GiB at 16,384 rows), and the sigmoid gate call's peak memory from
+1,344 MiB to 576 MiB at 8,192 rows (2,688 MiB to 1,152 MiB at 16,384 rows).
 
 I compared raw bit patterns in every case and no element differed:
 
@@ -69,11 +75,12 @@ I compared raw bit patterns in every case and no element differed:
   for single-query attend backward;
 - layout and sink kernels on 662,855,552 elements and batched FlexAttention outputs and gradients on 2,216,006,144
   elements on a B300;
-- logit softcap outputs and gradients across `fp32`, `bf16` and `fp16` on 225,751,040 elements on a B300.
+- logit softcap outputs and gradients across `fp32`, `bf16` and `fp16` on 225,751,040 elements on a B300;
+- sigmoid output gate outputs and gradients across `bf16` and `fp32` on 88,080,384 elements on a B300.
 
 The GPU tests `tests/gpu/kernels/test_frozen_bank_fused_dequant.py`, `test_softcapped_swiglu.py`,
-`test_block_residual_kernels.py`, `test_logit_softcap.py`, `tests/gpu/models/test_inkling2_block_residual.py` and
-`test_inkling2_relative_flex.py` pass on a B300.
+`test_block_residual_kernels.py`, `test_logit_softcap.py`, `test_sigmoid_gate.py`,
+`tests/gpu/models/test_inkling2_block_residual.py` and `test_inkling2_relative_flex.py` pass on a B300.
 
 ## How to reproduce
 
@@ -107,6 +114,8 @@ Nothing.
   elements up. Smaller shapes run PyTorch to avoid launch overhead.
 - Logit softcap fuses for CUDA tensors from 32M elements up across `fp32`, `bf16` and `fp16`. Smaller tensors, CPU
   tensors, other dtypes and `torch_compile` regions run PyTorch.
+- Sigmoid output gate fuses for `bf16` and `fp32` CUDA tensors from 16M elements up. Smaller shapes (such as 1,024 rows
+  at width 4608), CPU tensors, other dtypes and `torch_compile` regions run PyTorch.
 - After the last changes the full bit comparisons ran on a B300 only. On an H100 independent reviews ran the
   earlier dequantization and block-residual norm comparisons before those changes. Nothing is tested on RTX 6000 PRO
   or on a Triton version other than 3.6.0.
