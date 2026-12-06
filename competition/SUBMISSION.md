@@ -53,15 +53,15 @@ Eight changes in the Inkling 2 training step land here. Each is bit-identical to
 ## Result
 
 The judged 12-point reference run has not run yet, so `result` in the manifest is empty. On an unjudged 1-repeat
-preview on 4xB300 at prior commit `1db84297` before EXP-08b restored the `8192 * 4608` grad threshold against
-`b33183ca`, losses matched to `+0.000%` across all 25 steps and `verify-ep` reported zero deltas:
+preview on 4xB300 at Checkpoint 3 (`c7e74293`) against `b33183ca`, losses matched to `+0.000%` across all 25 steps on
+all 3 points and `verify-ep` reported zero deltas:
 
-- `1024x1`: `1.647 s` to `0.959 s`, `621.7` to `1,069.4` tok/s/GPU (`1.720x`; `111.7` vs `111.8` GiB
-  allocated, `118.9` vs `118.5` GiB reserved; was `0.928 s` at Checkpoint 1);
-- `8192x1`: `5.117 s` to `3.116 s`, `1,602.0` to `2,630.0` tok/s/GPU (`1.642x`; `146.7` vs `147.1` GiB
-  allocated, `158.7` vs `159.6` GiB reserved);
-- `4096x6`: `13.203 s` to `8.033 s`, `1,861.3` to `3,059.4` tok/s/GPU (`1.644x`; `232.2` vs `232.8` GiB
-  allocated, `252.7` vs `258.3` GiB reserved).
+- `1024x1`: `1.645 s` to `0.958 s`, `622.4` to `1,066.5` tok/s/GPU (`1.713x`; `111.7` vs `111.8` GiB
+  allocated, `118.9` vs `118.5` GiB reserved);
+- `8192x1`: `5.095 s` to `3.072 s`, `1,608.2` to `2,666.1` tok/s/GPU (`1.658x`; `146.7` vs `147.1` GiB
+  allocated, `158.8` vs `159.6` GiB reserved);
+- `4096x6`: `13.157 s` to `7.921 s`, `1,867.8` to `3,102.5` tok/s/GPU (`1.661x`, `-5.236 s/step`; `232.2` vs
+  `232.8` GiB allocated, `252.7` vs `258.3` GiB reserved).
 
 This section also holds kernel-only medians on one B300 with Triton 3.6.0 and torch 2.11.0 in image 1.3.0.
 
@@ -112,12 +112,11 @@ I compared raw bit patterns in every case and no element differed:
 - short-convolution kernels, unpatched module parity on 1,047,339,008 elements, and `Inkling2ShortConvolution`
   `short_conv_residual` across contiguous and non-contiguous cases on 714,477,392 elements on a B300.
 
-All nine GPU test suites pass on a B300: `tests/gpu/kernels/test_short_conv_ops.py` (`4/4`) passes on EXP-12
-(`63b83238`), `tests/gpu/models/test_inkling2_relative_flex.py` (`8/8`) passes on EXP-11 (`429b0707`),
-`tests/gpu/kernels/test_block_residual_kernels.py` (`15/15`, wall ratios `0.356x..0.906x`) and
-`tests/gpu/models/test_inkling2_block_residual.py` (`2/2`) pass after EXP-08b restored `8192 * 4608`, while
-`test_frozen_bank_fused_dequant.py`, `test_softcapped_swiglu.py`, `test_logit_softcap.py`, `test_sigmoid_gate.py`
-and `test_l2_clip.py` passed at `1db84297`.
+All nine GPU test suites (`61/61` subchecks) pass sequentially on an idle B300 at `c7e74293`:
+`tests/gpu/kernels/test_block_residual_kernels.py` (`15/15`), `test_frozen_bank_fused_dequant.py` (`7/7`),
+`test_softcapped_swiglu.py` (`9/9`), `tests/gpu/models/test_inkling2_block_residual.py` (`2/2`),
+`test_inkling2_relative_flex.py` (`8/8`), `test_logit_softcap.py` (`6/6`), `test_sigmoid_gate.py` (`4/4`),
+`test_l2_clip.py` (`6/6`) and `test_short_conv_ops.py` (`4/4`).
 
 ## How to reproduce
 
@@ -136,7 +135,7 @@ Nothing.
 ## Limits
 
 - The judged 12-point x >=3-repeat reference kit run has not run yet; only the unjudged 3-point 1-repeat preview above
-  ran at prior commit `1db84297` before EXP-08b restored `8192 * 4608`, now pending Checkpoint 3 re-measure on 4xB300.
+  ran at Checkpoint 3 (`c7e74293`) on 4xB300.
 - The decode is a fixed cost per layer and step, so short sequences gain most from it and long sequences least.
 - A bank of about 64 rows or fewer decodes slower than before: 8 experts of 2 rows at `K = 4608` take
   4.73 microseconds of GPU time against 1.40. No shipped model has one. A bank whose `K` is not a multiple of 256
