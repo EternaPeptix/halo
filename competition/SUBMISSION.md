@@ -27,7 +27,8 @@ Eight changes in the Inkling 2 training step land here. Each is bit-identical to
   module and its autograd one operation at a time.
 - **Block residual norm and single-query attend:** The block attention residual's RMS norm ran as separate eager passes
   over the stacked block states, and its backward ran two `K=1` FP32 GEMMs through cuBLAS.
-  `halo/kernels/block_residual.py` fuses the norm's elementwise passes into three Triton kernels and fuses the
+  `halo/kernels/block_residual.py` fuses the norm's elementwise passes into three Triton kernels (including backward
+  `mean_grad` fusion and an in-place `no_grad` path, shared with `Inkling2LoopMessageAttentionResidual`) and fuses the
   single-query backward stack reduction into `_attend_k1_bwd_kernel`, leaving every forward matmul and reduction on
   the same torch calls.
 - **Batched relative FlexAttention and layout kernels:** `halo/models/attention/inkling2_relative_flex.py` batches
@@ -83,7 +84,8 @@ I compared raw bit patterns in every case and no element differed:
 - the SwiGLU forward on all 2^32 pairs of bf16 inputs and its backward on 77.3 billion triples of gate, up and
   upstream gradient, on a B300 and on an H100;
 - the block residual's output and every gradient on 243,086,250,480 elements on a B300, plus 1,539,682,214 elements
-  for single-query attend backward;
+  for single-query attend backward and 353,193,984 elements across fused backward `mean_grad`, `no_grad` in-place
+  scaling and `Inkling2LoopMessageAttentionResidual`;
 - layout and sink kernels on 662,855,552 elements and batched FlexAttention outputs and gradients on 2,216,006,144
   elements on a B300;
 - logit softcap outputs and gradients across `fp32`, `bf16` and `fp16` on 225,751,040 elements on a B300;
@@ -121,10 +123,11 @@ Nothing.
 - The fused SwiGLU matches torch's CUDA `tanh` and `exp` bit for bit in image 1.3.0, which its GPU test asserts.
   Another torch or Triton version must pass that test again. At expert-parallel size 1 the kernel is not warmed at
   load and compiles on the first step.
-- The block residual norm kernels run when the stacked tensor has at least 8192 x 4608 elements, which is
-  tokens x (blocks + 1) >= 8192 at Inkling-2-Small's width. Single-query attend backward runs outside `torch.compile`
-  and bf16 autocast when rows x (blocks + 1) >= 4096, so 1,024 tokens with 3 or more blocks and all >=2,048 tokens
-  fuse. Both hand to the eager function on CPU, for other dtypes and norm classes, and under `torch_compile`.
+- The block residual norm kernels run when the stacked tensor has at least 6144 x 4608 elements with gradients
+  enabled (tokens x (blocks + 1) >= 6144 at Inkling-2-Small's width) or 4096 x 4608 elements without gradients.
+  Single-query attend backward runs outside `torch.compile` and bf16 autocast when rows x (blocks + 1) >= 4096, so
+  1,024 tokens with 3 or more blocks and all >=2,048 tokens fuse. Both hand to the eager function on CPU, for other
+  dtypes and norm classes, and under `torch_compile`.
 - The layout transpose kernel runs on 4D middle-axis views from 24 MiB up, and fused sink scaling runs from 12M
   elements up. Smaller shapes run PyTorch to avoid launch overhead.
 - Logit softcap fuses for CUDA tensors from 32M elements up across `fp32`, `bf16` and `fp16`. Smaller tensors, CPU
