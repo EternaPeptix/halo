@@ -121,6 +121,43 @@ def to_contiguous_middle_axes(x: torch.Tensor) -> torch.Tensor:
     return x.contiguous()
 
 
+class _TransposeMiddleAxesBackwardOnly(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor) -> torch.Tensor:
+        return x.view_as(x)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor) -> torch.Tensor:
+        if (
+            grad_out.is_cuda
+            and grad_out.ndim == 4
+            and grad_out.is_contiguous()
+            and grad_out.numel() * grad_out.element_size() >= _TRANSPOSE_MIN_BYTES
+        ):
+            return _transpose_middle_axes_raw(grad_out.transpose(1, 2)).transpose(1, 2)
+        return grad_out
+
+
+def coalesce_backward_middle_axes(x: torch.Tensor) -> torch.Tensor:
+    """Forward identity preserving exact 4D strides for multi-row (``B > 1``) views; in backward, packs a contiguous
+    4D ``grad_out`` into transposed memory order via :func:`_transpose_middle_axes_raw` so an upstream
+    ``transpose(1, 2)`` sees a contiguous gradient without PyTorch's strided copy."""
+    if (
+        not torch.compiler.is_compiling()
+        and torch.is_grad_enabled()
+        and x.requires_grad
+        and x.is_cuda
+        and x.ndim == 4
+        and x.shape[0] > 1
+        and not x.is_contiguous()
+        and x.transpose(1, 2).is_contiguous()
+        and x.numel() * x.element_size() >= _TRANSPOSE_MIN_BYTES
+    ):
+        return _TransposeMiddleAxesBackwardOnly.apply(x)
+    return x
+
+
 @triton.jit(do_not_specialize=["B", "H", "T", "D", "stride_sb", "stride_sh", "stride_st"])
 def _sink_fwd_kernel(
     out_ptr,
@@ -322,12 +359,17 @@ def apply_attention_sink(out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tens
     return to_contiguous_middle_axes((out.float() * sink_share.unsqueeze(-1)).to(out.dtype).transpose(1, 2))
 
 
-def warm_attention_layout_kernels(device: torch.device, dtype: torch.dtype, head_dim: int = 128) -> None:
-    """Compile the 4D transpose and sink-apply kernels for one `(device, dtype, head_dim)` signature."""
+def warm_attention_layout_kernels(
+    device: torch.device, dtype: torch.dtype, head_dim: int = 128, rel_extent: int | None = None
+) -> None:
+    """Compile the 4D transpose and sink-apply kernels for one ``(device, dtype, head_dim[, rel_extent])`` signature."""
     if device.type != "cuda" or dtype not in _SINK_DTYPES:
         return
     base = torch.zeros(1, 2, 2, head_dim, device=device, dtype=dtype, requires_grad=True)
     _TransposeMiddleAxes.apply(base.transpose(1, 2)).sum().backward()
+    if rel_extent is not None and rel_extent > 0 and rel_extent != head_dim:
+        rel_base = torch.zeros(1, 2, 2, rel_extent, device=device, dtype=dtype, requires_grad=True)
+        _TransposeMiddleAxes.apply(rel_base.transpose(1, 2)).sum().backward()
     out = torch.zeros(1, 2, 2, head_dim, device=device, dtype=dtype, requires_grad=True)
     lse = torch.zeros(1, 2, 2, device=device, dtype=torch.float32, requires_grad=True)
     sinks = torch.zeros(1, 2, 2, 1, device=device, dtype=dtype, requires_grad=True)

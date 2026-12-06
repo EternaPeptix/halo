@@ -13,6 +13,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 from torch.nn.attention import flex_attention as flex_attention_module
 from torch.nn.attention.flex_attention import create_block_mask, create_mask, flex_attention
 
+from halo.kernels import attention_layouts
 from halo.model_loading.parallel import whole_model
 from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention import selection
@@ -427,6 +428,29 @@ def test_a_pin_the_kernel_replaces_is_named_in_a_warning(monkeypatch, caplog):
         _resolve(monkeypatch, None, cuda=True)
         _resolve(monkeypatch, "eager", cuda=True)
         assert "ignoring attn_implementation" not in caplog.text
+
+
+def test_coalesce_backward_middle_axes_falls_back_off_cuda(monkeypatch):
+    def fail(*_args, **_kwargs):
+        raise AssertionError("CPU or disabled call reached _TransposeMiddleAxesBackwardOnly")
+
+    monkeypatch.setattr(attention_layouts._TransposeMiddleAxesBackwardOnly, "apply", fail)
+    base = torch.randn(2, 8, 4, 16, requires_grad=True)
+    view = base.transpose(1, 2)
+    out = attention_layouts.coalesce_backward_middle_axes(view)
+    assert out is view
+    out.sum().backward()
+    assert base.grad is not None
+
+    with mock.patch.object(torch.compiler, "is_compiling", return_value=True):
+        base2 = torch.randn(2, 8, 4, 16, requires_grad=True)
+        view2 = base2.transpose(1, 2)
+        assert attention_layouts.coalesce_backward_middle_axes(view2) is view2
+
+    # B == 1 is always bypassed regardless of device or byte threshold.
+    b1_base = torch.randn(1, 8, 4, 16, requires_grad=True)
+    b1_view = b1_base.transpose(1, 2)
+    assert attention_layouts.coalesce_backward_middle_axes(b1_view) is b1_view
 
 
 if __name__ == "__main__":

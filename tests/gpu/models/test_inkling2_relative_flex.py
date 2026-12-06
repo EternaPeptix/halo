@@ -8,12 +8,16 @@ at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention'
 
 import time
 
+import pytest
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 
 from halo.kernels import attention_layouts
 from halo.kernels.attention_layouts import (
+    _t12_1d_kernel,
+    _t12_2d_kernel,
     apply_attention_sink,
+    coalesce_backward_middle_axes,
     supports_sink_apply,
     to_contiguous_middle_axes,
 )
@@ -260,6 +264,17 @@ def check_layout_kernels_and_batched_bits() -> None:
                 g_got = torch.autograd.grad(got, base, go)[0]
                 assert torch.equal(g_ref.view(bits), g_got.view(bits)), f"transpose bwd diff {dtype} D={d_dim}"
 
+                bwd_only = coalesce_backward_middle_axes(view)
+                assert bwd_only.stride() == view.stride() and bwd_only.data_ptr() == base.data_ptr()
+                assert torch.equal(bwd_only.contiguous().view(bits), ref.view(bits))
+                g_bwd_only = torch.autograd.grad(bwd_only, base, go)[0]
+                assert torch.equal(g_ref.view(bits), g_bwd_only.view(bits)), f"coalesce bwd diff {dtype} D={d_dim}"
+                # Non-contiguous grad falls back cleanly without error or diff.
+                go_nc = go.transpose(1, 2).contiguous().transpose(1, 2)
+                g_ref_nc = torch.autograd.grad(view, base, go_nc)[0]
+                g_got_nc = torch.autograd.grad(bwd_only, base, go_nc)[0]
+                assert torch.equal(g_ref_nc.view(bits), g_got_nc.view(bits))
+
             out_e = torch.randn(3, 16, 40, 128, device=DEV, dtype=dtype, requires_grad=True)
             lse_e = torch.randn(3, 16, 40, device=DEV, dtype=torch.float32, requires_grad=True)
             with torch.no_grad():
@@ -275,6 +290,31 @@ def check_layout_kernels_and_batched_bits() -> None:
             assert torch.equal(r_ref.view(bits), r_got.view(bits)), f"sink fwd diff {dtype}"
             for idx, btype in enumerate((bits, torch.int32, bits)):
                 assert torch.equal(g_ref[idx].view(btype), g_got[idx].view(btype)), f"sink bwd[{idx}] diff {dtype}"
+
+        # Preserve -0.0, subnormals, infinities, and custom NaN bit payloads through coalesce_backward_middle_axes.
+        nan_bits = torch.tensor([0x8000, 0x0001, 0x7F80, 0xFF80, 0x7E12, 0xFE34], dtype=torch.uint16, device=DEV)
+        special = nan_bits.view(torch.bfloat16).repeat(2, 3, 5, 4)
+        sp_base = torch.zeros(2, 5, 3, 24, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+        sp_view = sp_base.transpose(1, 2)
+        g_sp_ref = torch.autograd.grad(sp_view, sp_base, special)[0]
+        g_sp_got = torch.autograd.grad(coalesce_backward_middle_axes(sp_view), sp_base, special)[0]
+        assert torch.equal(g_sp_ref.view(torch.uint16), g_sp_got.view(torch.uint16))
+
+        # B == 1 passes through unchanged even when _TRANSPOSE_MIN_BYTES == 0.
+        b1_view = torch.randn(1, 40, 8, 128, device=DEV, dtype=torch.bfloat16, requires_grad=True).transpose(1, 2)
+        assert coalesce_backward_middle_axes(b1_view) is b1_view
+
+        # @once_differentiable backward refuses second derivative.
+        r2_base = torch.randn(2, 8, 4, 16, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+        r2_go = torch.ones(2, 4, 8, 16, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+        (g1,) = torch.autograd.grad(
+            coalesce_backward_middle_axes(r2_base.transpose(1, 2)),
+            r2_base,
+            r2_go,
+            create_graph=True,
+        )
+        with pytest.raises(RuntimeError, match="twice"):
+            g1.sum().backward()
 
         # Batched FlexAttention (B=3, T=300) vs row-by-row call: 0 diff bits across all outputs and grads.
         batch, heads, kv_heads, length, head_dim, extent = 3, 16, 4, 300, 128, 64
@@ -340,6 +380,8 @@ def check_layout_kernels_and_batched_bits() -> None:
         model = _model("inkling2_text").to(torch.bfloat16)
         _use(model, INKLING2_RELATIVE_FLEX)
         warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device(DEV))
+        dev_idx = torch.cuda.current_device()
+        warm_triton = (len(_t12_1d_kernel.device_caches[dev_idx][0]), len(_t12_2d_kernel.device_caches[dev_idx][0]))
         for b_sz in (1, 2, 4):
             ids = torch.randint(3, model.config.vocab_size, (b_sz, 300), device=DEV)
             with torch._dynamo.config.patch(error_on_recompile=True):
@@ -348,6 +390,10 @@ def check_layout_kernels_and_batched_bits() -> None:
                 out = model(input_ids=ids, use_cache=False).logits
                 out.float().square().mean().backward()
                 model.zero_grad(set_to_none=True)
+        assert (
+            len(_t12_1d_kernel.device_caches[dev_idx][0]),
+            len(_t12_2d_kernel.device_caches[dev_idx][0]),
+        ) == warm_triton
     finally:
         attention_layouts._TRANSPOSE_MIN_BYTES = saved_bytes
         attention_layouts._SINK_MIN_ELEMENTS = saved_elts

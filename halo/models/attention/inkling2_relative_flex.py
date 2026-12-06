@@ -17,6 +17,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.kernels.attention_layouts import (
     apply_attention_sink,
+    coalesce_backward_middle_axes,
     to_contiguous_middle_axes,
     warm_attention_layout_kernels,
 )
@@ -222,6 +223,8 @@ def inkling2_relative_flex_attention(
         query, key, value = (to_contiguous_middle_axes(t) for t in (query, key, value))
     records_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, position_bias))
     if records_grad:
+        if padding == 0 and position_bias.requires_grad:
+            position_bias = coalesce_backward_middle_axes(position_bias)
         # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
         query, key, value, position_bias = (
             t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value, position_bias)
@@ -281,7 +284,7 @@ def warm_inkling2_relative_flex_kernels(
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
     for call in sorted(calls, key=str):
-        warm_attention_layout_kernels(device, dtype, call.head_dim)
+        warm_attention_layout_kernels(device, dtype, call.head_dim, rel_extent=call.extent)
         span = max(call.extent, _TILE)
         seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents
         position_ids = torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)
