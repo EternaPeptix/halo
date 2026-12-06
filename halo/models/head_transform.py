@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
+from halo.kernels.logit_softcap import softcap_logits
 from halo.models.introspection.config_access import get_config_field, text_config
 from halo.models.introspection.model_classes import transformers_model_class
 from halo.models.introspection.module_tree import hidden_state_backbone, module_path
@@ -46,7 +47,7 @@ class HeadTransform:
         if self.logit_scale is not None:
             logits = logits * self.logit_scale
         if self.softcap is not None:
-            logits = torch.tanh(logits / self.softcap) * self.softcap
+            logits = softcap_logits(logits, self.softcap)
         return logits
 
 
