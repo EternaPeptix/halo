@@ -28,6 +28,7 @@ def test_cpu_inputs_run_the_eager_function_bit_for_bit(num_queries, blocks, monk
         raise AssertionError("a CPU call reached the kernels")
 
     monkeypatch.setattr(block_residual, "normalized_states", fail)
+    monkeypatch.setattr(block_residual, "attend_single_query", fail)
     module = _module(num_queries)
     block_states = torch.randn(2, 5, blocks, HIDDEN).bfloat16().requires_grad_()
     partial = torch.randn(2, 5, HIDDEN, requires_grad=True)
@@ -51,6 +52,13 @@ def test_supports_refuses_what_the_kernels_do_not_take():
     assert not block_residual.supports(block_states.bfloat16(), partial)
     meta_blocks, meta_partial = block_states.to("meta"), partial.to("meta")
     assert not block_residual.supports(meta_blocks, meta_partial)
+    stacked = torch.zeros(1, 4, 2, HIDDEN, requires_grad=True)
+    queries = torch.zeros(1, HIDDEN, requires_grad=True)
+    assert not block_residual.supports_single_query_attend(stacked, queries)
+    assert not block_residual.supports_single_query_attend(stacked.to("meta"), queries.to("meta"))
+    out = block_residual.attend_single_query(stacked, queries)
+    out.sum().backward()
+    assert stacked.grad is not None and queries.grad is not None
 
 
 if __name__ == "__main__":

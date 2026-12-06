@@ -30,6 +30,7 @@ HIDDEN = 4608
 MODEL_QUERIES = (1, 3)
 MODEL_BLOCKS = tuple(range(1, 9))
 DEFAULT_THRESHOLD = kernels.MIN_STACKED_ELEMENTS
+DEFAULT_SINGLE_QUERY_STATES = kernels.MIN_SINGLE_QUERY_STATES
 WALL_TOLERANCE = 1.05
 _BITS = {torch.float32: torch.int32, torch.bfloat16: torch.int16}
 
@@ -221,14 +222,54 @@ def check_special_values():
         return edit
 
     check_bitwise(3, 4, 8, scale=0.0)
+    check_bitwise(1, 4, 8, scale=0.0)
     check_bitwise(3, 4, 8, edit=zero_states)
+    check_bitwise(1, 4, 8, edit=zero_states)
     for scale in (1e-30, 1e-23, 1e-3, 1e12, 1e18, 1e30):
         check_bitwise(3, 4, 8, scale=scale)
         check_bitwise(1, 4, 8, scale=scale, partial_dtype=torch.bfloat16)
     check_subnormals()
     for value in (float("nan"), float("inf"), float("-inf")):
         check_bitwise(3, 4, 8, edit=with_special(value))
+        check_bitwise(1, 4, 8, edit=with_special(value))
         check_bitwise(1, 4, 8, edit=with_special(value), partial_dtype=torch.bfloat16, autocast=True)
+
+
+def check_single_query_attend():
+    """Single-query attend matches eager bit-for-bit at both model widths (2304, 4608), with query gradients,
+    non-zero NaN payloads, and refuses unsupported shapes (single token row, single state, multi-query, autocast)."""
+    nan_bits = torch.tensor([0x7FC01234, 0xFFC00001], dtype=torch.uint32, device=DEV).view(torch.float32)
+
+    def with_nan_payloads(block_states, partial):
+        block_states[0, 0, 0, 7] = nan_bits[0].to(block_states.dtype)
+        partial[0, 1, 11] = nan_bits[1].to(partial.dtype)
+
+    for hidden in (2304, HIDDEN):
+        for train_query in (False, True):
+            for grads in ((True, True), (True, False), (False, True)):
+                check_bitwise(1, 4, 8, hidden=hidden, grads=grads, train_query=train_query)
+            check_bitwise(1, 4, 8, hidden=hidden, train_query=train_query, edit=with_nan_payloads)
+
+    assert not kernels.supports_single_query_attend(
+        torch.empty(1, 1, 2, HIDDEN, device=DEV), torch.empty(1, HIDDEN, device=DEV)
+    )
+    assert not kernels.supports_single_query_attend(
+        torch.empty(1, 4, 1, HIDDEN, device=DEV), torch.empty(1, HIDDEN, device=DEV)
+    )
+    assert not kernels.supports_single_query_attend(
+        torch.empty(1, 4, 2, HIDDEN, device=DEV), torch.empty(3, HIDDEN, device=DEV)
+    )
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        assert not kernels.supports_single_query_attend(
+            torch.empty(1, 4, 2, HIDDEN, device=DEV), torch.empty(1, HIDDEN, device=DEV)
+        )
+    with _real_threshold():
+        assert not kernels.supports_single_query_attend(
+            torch.empty(1, 1024, 3, HIDDEN, device=DEV), torch.empty(1, HIDDEN, device=DEV)
+        )
+        assert kernels.supports_single_query_attend(
+            torch.empty(1, 1024, 4, HIDDEN, device=DEV), torch.empty(1, HIDDEN, device=DEV)
+        )
 
 
 def check_matches_upstream_in_value():
@@ -277,7 +318,12 @@ def _compiled_binaries() -> int:
     device = torch.cuda.current_device()
     return sum(
         len(fn.device_caches[device][0])
-        for fn in (kernels._states_kernel, kernels._scale_kernel, kernels._backward_kernel)
+        for fn in (
+            kernels._states_kernel,
+            kernels._scale_kernel,
+            kernels._backward_kernel,
+            kernels._attend_k1_bwd_kernel,
+        )
     )
 
 
@@ -287,7 +333,7 @@ def check_no_compile_after_the_warm_up():
     changes nothing."""
     shell = _Shell().to(DEV)
     shell.embed.to(torch.float32)
-    for fn in (kernels._states_kernel, kernels._scale_kernel, kernels._backward_kernel):
+    for fn in (kernels._states_kernel, kernels._scale_kernel, kernels._backward_kernel, kernels._attend_k1_bwd_kernel):
         fn.device_caches.clear()
     assert _compiled_binaries() == 0
     _warm_block_residual_kernels(shell)
@@ -312,12 +358,15 @@ def check_no_compile_after_the_warm_up():
 
 @contextmanager
 def _real_threshold():
-    forced = kernels.MIN_STACKED_ELEMENTS
+    forced_elements = kernels.MIN_STACKED_ELEMENTS
+    forced_states = kernels.MIN_SINGLE_QUERY_STATES
     kernels.MIN_STACKED_ELEMENTS = DEFAULT_THRESHOLD
+    kernels.MIN_SINGLE_QUERY_STATES = DEFAULT_SINGLE_QUERY_STATES
     try:
         yield
     finally:
-        kernels.MIN_STACKED_ELEMENTS = forced
+        kernels.MIN_STACKED_ELEMENTS = forced_elements
+        kernels.MIN_SINGLE_QUERY_STATES = forced_states
 
 
 def _tokens_for(blocks, stacked_elements, hidden=HIDDEN):
@@ -452,17 +501,20 @@ def check_torch_compile_runs_the_eager_function():
     raise (and does, called outside the compile), the compiled wrapper runs, and it returns the compiled eager
     function's bits (values, if two compiled graphs of the same function differ in bits)."""
     module = _module(3)
+    module_one = _module(1)
     block_states, partial = _inputs(5, 300)
     probe = torch.randn(3, 1, 300, HIDDEN, device=DEV)
     assert kernels.supports(block_states, partial)
     calls = []
-    real = kernels.normalized_states
+    real_norm = kernels.normalized_states
+    real_attend = kernels.attend_single_query
 
     def refuse(*args):
         calls.append(args)
         raise AssertionError("the fused entry was called")
 
     kernels.normalized_states = refuse
+    kernels.attend_single_query = refuse
     try:
         try:
             fused(module, block_states, partial)
@@ -470,19 +522,30 @@ def check_torch_compile_runs_the_eager_function():
             pass
         else:
             raise AssertionError("the patched entry is not on the fused path outside the compile")
+        try:
+            with torch.no_grad():
+                eager(module_one, block_states, partial)
+                fused(module_one, block_states, partial)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("attend_single_query is not on the nq=1 fused path outside the compile")
         calls.clear()
 
-        def wrapper(forward):
+        def wrapper(forward, target_module=module):
             def call(block_states, partial):
-                return torch.stack(forward(module, block_states, partial))
+                return torch.stack(forward(target_module, block_states, partial))
 
             return torch.compile(call)
 
         got = wrapper(fused)(block_states, partial)
         (got * probe).sum().backward()
         want = wrapper(eager)(block_states, partial)
+        got_one = wrapper(fused, module_one)(block_states, partial)
+        got_one.sum().backward()
     finally:
-        kernels.normalized_states = real
+        kernels.normalized_states = real_norm
+        kernels.attend_single_query = real_attend
     assert not calls, "the fused entry was called under torch.compile"
     assert block_states.grad is not None and partial.grad is not None
     if not torch.equal(got, want):
@@ -494,6 +557,7 @@ def check_torch_compile_runs_the_eager_function():
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     kernels.MIN_STACKED_ELEMENTS = 0
+    kernels.MIN_SINGLE_QUERY_STATES = 0
     for name, fn in (
         ("every_model_shape", check_every_model_shape),
         ("real_token_counts", check_real_token_counts),
@@ -501,6 +565,7 @@ def run(ctx) -> dict:
         ("grad_requests", check_grad_requests),
         ("no_grad_forward", check_no_grad_forward),
         ("special_values", check_special_values),
+        ("single_query_attend", check_single_query_attend),
         ("matches_upstream_in_value", check_matches_upstream_in_value),
         ("control_sees_a_different_summation_order", check_control_sees_a_different_summation_order),
         ("no_compile_after_the_warm_up", check_no_compile_after_the_warm_up),

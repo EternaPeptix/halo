@@ -61,10 +61,10 @@ def _block_attention_residual_eager(self, block_states, partial_block_states):
     three times this peak at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this
     family, the same two matmuls."""
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
-    return _attend(self, self.norm(stacked_states))
+    return _attend_eager(self, self.norm(stacked_states))
 
 
-def _attend(self, stacked_states):
+def _attend_eager(self, stacked_states):
     hidden_size = stacked_states.shape[-1]
     queries = self.query.float().view(-1, hidden_size)
     # [..., blocks, queries], normalized over the blocks
@@ -72,13 +72,25 @@ def _attend(self, stacked_states):
     return (weights.transpose(-1, -2) @ stacked_states).unbind(-2)
 
 
+def _attend(self, stacked_states):
+    hidden_size = stacked_states.shape[-1]
+    queries = self.query.float().view(-1, hidden_size)
+    if block_residual.supports_single_query_attend(stacked_states, queries):
+        return (block_residual.attend_single_query(stacked_states, queries),)
+    return _attend_eager(self, stacked_states)
+
+
 def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """The eager residual with its norm's elementwise passes fused on CUDA, bit for bit: the stack, its squares, the
-    scaling and the norm's backward are Triton kernels that apply the eager path's operations to each element, and its
-    reductions and matmuls are the same torch calls on the same tensors."""
-    if not block_residual.supports(block_states, partial_block_states) or not isinstance(self.norm, _NORM_CLASSES):
+    """The eager residual with its norm's elementwise passes and single-query backward fused on CUDA, bit for bit: each
+    triton kernel applies the eager path's operations, order and roundings, while small-state norms stay on PyTorch so
+    the norm only fuses above its launch-overhead bound."""
+    if not isinstance(self.norm, _NORM_CLASSES):
         return _block_attention_residual_eager(self, block_states, partial_block_states)
-    return _attend(self, block_residual.normalized_states(block_states, partial_block_states, self.norm.eps))
+    if block_residual.supports(block_states, partial_block_states):
+        stacked_states = block_residual.normalized_states(block_states, partial_block_states, self.norm.eps)
+    else:
+        stacked_states = self.norm(torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float())
+    return _attend(self, stacked_states)
 
 
 def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:

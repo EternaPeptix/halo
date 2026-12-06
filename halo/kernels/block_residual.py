@@ -1,7 +1,7 @@
-"""Triton kernels for the elementwise passes of the unscaled RMS norm in Inkling 2's block attention residual, each
-element computed with the eager path's operations, order and roundings (fp32 contraction off): the stack of the states
-with their squares, the scaling by the reciprocal root, and the norm's backward with the gradients cast to the inputs'
-dtypes. Every reduction and both matmuls stay the torch calls of the eager path, so results are bit-identical to it."""
+"""Triton kernels for Inkling 2's block attention residual: the unscaled RMS norm elementwise passes and the single-query
+backward stack reduction, each element computed with the eager path's operations, order and roundings (fp32 contraction
+off). Every forward matmul and reduction stays the torch calls of the eager path, so results and gradients are
+bit-identical to it."""
 
 from __future__ import annotations
 
@@ -23,6 +23,10 @@ _FLOATS = (torch.float32, torch.bfloat16)
 # backward at 4100 (3 queries, 3 blocks, 1,025 tokens) at 1.084. The bound is the one no measurement exceeds 1.0 above.
 # Both paths are bit-identical, so the switch changes no result.
 MIN_STACKED_ELEMENTS = 8192 * 4608
+# Below this many token-state rows (``rows * (nb + 1) < 4096``, e.g. 1,024 tokens with 1-2 finished blocks) the
+# fused single-query backward launch does not beat two small PyTorch calls in wall time, so ``supports_single_query_attend``
+# keeps eager; from 4,096 rows up (1,024 tokens x 3+ blocks, and all >=2,048 tokens) it wins across all widths.
+MIN_SINGLE_QUERY_STATES = 4096
 
 
 @triton.jit(do_not_specialize=["nb"])
@@ -177,3 +181,125 @@ def warm_block_residual_kernels(
     with torch.no_grad():
         normalized_states(blocks, partial, 1e-6)
     normalized_states(blocks, partial, 1e-6).sum().backward()
+    stacked = torch.zeros(1, 2, 2, hidden, device=device, dtype=torch.float32, requires_grad=True)
+    queries = torch.zeros(1, hidden, device=device, dtype=torch.float32, requires_grad=True)
+    with torch.no_grad():
+        _AttendSingleQuery.apply(stacked, queries)
+    _AttendSingleQuery.apply(stacked, queries).sum().backward()
+
+
+@triton.jit(do_not_specialize=["rows", "states"])
+def _attend_k1_bwd_kernel(
+    weights_ptr,
+    grad_out_ptr,
+    grad_logits_ptr,
+    queries_ptr,
+    grad_stacked_ptr,
+    rows,
+    states,
+    hidden,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    tiles = tl.cdiv(hidden, BLOCK)
+    row = pid // tiles
+    col_tile = pid - row * tiles
+    cols = col_tile * BLOCK + tl.arange(0, BLOCK)
+    in_col = cols < hidden
+
+    g = tl.load(grad_out_ptr + row * hidden + cols, mask=in_col, other=0.0)
+    q = tl.load(queries_ptr + cols, mask=in_col, other=0.0)
+    base_state = row * states
+
+    for s in range(states):
+        idx = base_state + s
+        w = tl.load(weights_ptr + idx)
+        dl = tl.load(grad_logits_ptr + idx)
+        # Match cuBLAS K=1 batched GEMM's +0.0 accumulator initialization so -0.0 becomes +0.0.
+        ds = tl.fma(w, g, 0.0) + tl.fma(dl, q, 0.0)
+        tl.store(grad_stacked_ptr + idx * hidden + cols, ds, mask=in_col)
+
+
+def supports_single_query_attend(stacked: torch.Tensor, queries: torch.Tensor) -> bool:
+    """Whether single-query attention uses the fused backward path: CUDA fp32 inputs outside ``torch.compile`` and
+    autocast, with at least two token rows, two block states, and ``MIN_SINGLE_QUERY_STATES`` token-state rows."""
+    if (
+        torch.compiler.is_compiling()
+        or not stacked.is_cuda
+        or not queries.is_cuda
+        or stacked.dtype != torch.float32
+        or queries.dtype != torch.float32
+        or torch.is_autocast_enabled(stacked.device.type)
+    ):
+        return False
+    if stacked.ndim < 3 or queries.ndim != 2 or queries.shape[0] != 1:
+        return False
+    states, hidden = stacked.shape[-2], stacked.shape[-1]
+    if hidden == 0 or queries.shape[-1] != hidden or states < 2:
+        return False
+    rows = stacked.numel() // (states * hidden)
+    return rows >= 2 and rows * states >= MIN_SINGLE_QUERY_STATES
+
+
+class _AttendSingleQuery(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, stacked: torch.Tensor, queries: torch.Tensor) -> torch.Tensor:
+        stacked = stacked.contiguous()
+        queries = queries.contiguous()
+        hidden = stacked.shape[-1]
+        scale = hidden**-0.5
+        weights = (stacked @ queries.T * scale).softmax(dim=-2)
+        out = (weights.transpose(-1, -2) @ stacked).squeeze(-2)
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+            ctx.save_for_backward(stacked, weights, queries)
+            ctx.scale = scale
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        stacked, weights, queries = ctx.saved_tensors
+        states, hidden = stacked.shape[-2], stacked.shape[-1]
+        rows = stacked.numel() // (states * hidden)
+        st_m = stacked.reshape(rows, states, hidden)
+        w_m = weights.reshape(rows, states, 1)
+        go_flat = grad_out.contiguous().reshape(rows, hidden)
+        grad_w = torch.bmm(go_flat.unsqueeze(1), st_m.transpose(-1, -2)).transpose(-1, -2)
+        grad_logits = torch._softmax_backward_data(grad_w, w_m, -2, w_m.dtype)
+        grad_raw = grad_logits * ctx.scale
+
+        grad_queries = None
+        if ctx.needs_input_grad[1]:
+            grad_queries = (stacked.reshape(rows * states, hidden).T @ grad_raw.reshape(rows * states, 1)).T
+
+        grad_stacked = None
+        if ctx.needs_input_grad[0]:
+            grad_stacked = torch.empty(stacked.shape, device=stacked.device, dtype=stacked.dtype)
+            _attend_k1_bwd_kernel[(rows * triton.cdiv(hidden, BLOCK),)](
+                w_m.contiguous(),
+                go_flat,
+                grad_raw.contiguous(),
+                queries.squeeze(0),
+                grad_stacked,
+                rows,
+                states,
+                hidden,
+                BLOCK=BLOCK,
+                num_warps=NUM_WARPS,
+                enable_fp_fusion=False,
+            )
+        return grad_stacked, grad_queries
+
+
+def attend_single_query(stacked: torch.Tensor, queries: torch.Tensor) -> torch.Tensor:
+    """Single-query block attention residual with fused backward, ``[..., hidden]`` fp32, bit-identical to
+    ``(softmax(stacked @ queries.T * H**-0.5, -2).mT @ stacked).squeeze(-2)`` and its gradients."""
+    if (
+        supports_single_query_attend(stacked, queries)
+        and torch.is_grad_enabled()
+        and (stacked.requires_grad or queries.requires_grad)
+    ):
+        return _AttendSingleQuery.apply(stacked, queries)
+    hidden = stacked.shape[-1]
+    weights = (stacked @ queries.T * hidden**-0.5).softmax(dim=-2)
+    return (weights.transpose(-1, -2) @ stacked).squeeze(-2)
