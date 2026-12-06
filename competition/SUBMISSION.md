@@ -15,7 +15,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Seven changes in the Inkling 2 training step land here. Each is bit-identical to the path it replaces.
+Eight changes in the Inkling 2 training step land here. Each is bit-identical to the path it replaces.
 
 - **Frozen-bank dequantization:** Halo decodes each frozen NVFP4 or MXFP8 expert bank to bf16 before every expert
   matmul: in the forward pass, when gradient checkpointing recomputes it, and in the backward pass. The fused kernel
@@ -42,6 +42,9 @@ Seven changes in the Inkling 2 training step land here. Each is bit-identical to
 - **Per-head L2 clip:** `halo/kernels/l2_clip.py` fuses casts, scaling and clamping for all six `Inkling2` and
   `Inkling2Loop` L2 clip modules: `D=16` runs in a single Triton pass while `D=128` keeps PyTorch's norm and
   scale-dot reductions for bit-identical rounding.
+- **Short-convolution fusion:** `halo/kernels/short_conv_ops.py` fuses 4-tap `DynamicShortConvolution` from 512K
+  elements up using ATen's pairwise reduction order and fuses `ShortConvolution` post-conv residual scaling from 64M
+  elements up while leaving `causal_conv1d_fn` unchanged.
 
 ## Result
 
@@ -63,13 +66,16 @@ kernel-only timings. They are medians on one B300 with Triton 3.6.0 and torch 2.
 | Sigmoid output gate, forward plus backward | 8,192 x 4608, bf16 | 1x (1,344 MiB) | 2.90x faster (576 MiB) |
 | Sigmoid output gate, forward plus backward | 16,384 x 4608, bf16 | 1x (2,688 MiB) | 3.29x faster (1,152 MiB) |
 | Per-head L2 clip, forward plus backward | 8,192 tokens (`L2Clip` / `Scaled` / `LogScaled`) | 1x (1,063.5 MiB) | 2.85x / 1.87x / 1.28x (483.0 MiB) |
+| Dynamic short convolution, forward plus backward | 6x4096, width 1024, bf16 | 3.741 ms | 0.834 ms |
+| Post-conv residual scale, forward plus backward | 6x4096, width 4608, bf16 | 1.010 ms | 0.591 ms |
 
 The dequantization timings come from `competition/bench/dequant_bench.py`. On one H100 the 96-expert NVFP4 bank
 takes 1.976 ms against 4.817 ms. The SwiGLU call's peak memory at 8,192 rows falls from 684 MiB to 108 MiB, the block
 residual call's peak above its inputs from 8.02 GiB to 5.49 GiB, the logit softcap call's peak memory from 36.63 GiB
 to 24.42 GiB at 8,192 rows (73.27 GiB to 48.84 GiB at 16,384 rows), the sigmoid gate call's peak memory from
-1,344 MiB to 576 MiB at 8,192 rows (2,688 MiB to 1,152 MiB at 16,384 rows), and the L2 clip call's peak memory from
-1,063.5 MiB to 483.0 MiB at 8,192 tokens.
+1,344 MiB to 576 MiB at 8,192 rows (2,688 MiB to 1,152 MiB at 16,384 rows), the L2 clip call's peak memory from
+1,063.5 MiB to 483.0 MiB at 8,192 tokens, and the dynamic short convolution call's peak memory from 1,777.5 MiB to
+725.5 MiB at `6x4096`.
 
 I compared raw bit patterns in every case and no element differed:
 
@@ -83,11 +89,13 @@ I compared raw bit patterns in every case and no element differed:
 - logit softcap outputs and gradients across `fp32`, `bf16` and `fp16` on 225,751,040 elements on a B300;
 - sigmoid output gate outputs and gradients across `bf16` and `fp32` on 88,080,384 elements on a B300;
 - per-head L2 clip outputs and gradients across all six `Inkling2` and `Inkling2Loop` classes on 115,451,904 elements
-  on a B300.
+  on a B300;
+- short-convolution kernels and unpatched module parity on 1,047,339,008 elements on a B300.
 
 The GPU tests `tests/gpu/kernels/test_frozen_bank_fused_dequant.py`, `test_softcapped_swiglu.py`,
 `test_block_residual_kernels.py`, `test_logit_softcap.py`, `test_sigmoid_gate.py`, `test_l2_clip.py`,
-`tests/gpu/models/test_inkling2_block_residual.py` and `test_inkling2_relative_flex.py` pass on a B300.
+`test_short_conv_ops.py`, `tests/gpu/models/test_inkling2_block_residual.py` and `test_inkling2_relative_flex.py`
+pass on a B300.
 
 ## How to reproduce
 
@@ -125,6 +133,8 @@ Nothing.
   at width 4608), CPU tensors, other dtypes and `torch_compile` regions run PyTorch.
 - Per-head L2 clip fuses elementwise casts, scaling and clamping in Triton while keeping `D=128` norm and scale-dot
   reductions in PyTorch so reduction rounding does not change. CPU tensors, other dtypes and `torch_compile` regions run PyTorch.
+- Short-convolution fusion runs on CUDA from 512K elements up for 4-tap `DynamicShortConvolution` and from 64M elements
+  up for `ShortConvolution` post-conv scaling. Smaller shapes, CPU tensors, other dtypes and `torch_compile` regions run PyTorch.
 - After the last changes the full bit comparisons ran on a B300 only. On an H100 independent reviews ran the
   earlier dequantization and block-residual norm comparisons before those changes. Nothing is tested on RTX 6000 PRO
   or on a Triton version other than 3.6.0.
