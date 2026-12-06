@@ -192,6 +192,71 @@ def check_warmup_threshold_and_guards() -> None:
         kernel_size=4,
     )
 
+    # Short-conv residual guards: non-contiguous, D % 8 != 0, grad vs no_grad thresholds, and @once_differentiable.
+    w_4608 = torch.empty(4608, 4, device=DEV, dtype=torch.bfloat16)
+    x_nc = torch.randn(2, 4608, 769, device=DEV, dtype=torch.bfloat16).transpose(1, 2)
+    assert not short_conv_ops.supports_short_conv_residual(x_nc, w_4608)
+    assert not short_conv_ops.supports_short_conv_residual(
+        torch.empty(1, 1024, 100, device=DEV, dtype=torch.bfloat16),
+        torch.empty(100, 4, device=DEV, dtype=torch.bfloat16),
+    )
+    x_mid = torch.empty(1, 4096, 4608, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    x_big = torch.empty(1, 8192, 4608, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    x_small = torch.empty(1, 128, 4608, device=DEV, dtype=torch.bfloat16)
+    assert not short_conv_ops.supports_short_conv_residual(x_mid, w_4608)
+    assert short_conv_ops.supports_short_conv_residual(x_big, w_4608)
+    with torch.no_grad():
+        assert short_conv_ops.supports_short_conv_residual(x_mid, w_4608)
+        assert not short_conv_ops.supports_short_conv_residual(x_small, w_4608)
+
+    apply_inkling2_patches()
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    saved_sc = short_conv_ops.MIN_SHORT_CONV_ELEMENTS
+    saved_ng = short_conv_ops.MIN_SHORT_CONV_NO_GRAD_ELEMENTS
+    short_conv_ops.MIN_SHORT_CONV_ELEMENTS = 0
+    short_conv_ops.MIN_SHORT_CONV_NO_GRAD_ELEMENTS = 0
+    try:
+        mod_nc = inkling2_modeling.Inkling2ShortConvolution(4608, 4, 0, 0).to(DEV, dtype=torch.bfloat16)
+        mod_nc.conv1d.bias = torch.nn.Parameter(torch.randn(4608, device=DEV, dtype=torch.bfloat16))
+        x_nc_a = x_nc.clone().detach().requires_grad_(True)
+        x_nc_b = x_nc.clone().detach().requires_grad_(True)
+        go_nc = torch.randn_like(x_nc)
+
+        res_ref = x_nc_a.float()
+        conv_ref = inkling2_modeling.causal_conv1d_fn(
+            res_ref.transpose(1, 2), mod_nc.conv1d.weight.squeeze(1), mod_nc.conv1d.bias
+        )
+        y_ref = ((conv_ref.transpose(1, 2) + res_ref) / math.sqrt(5)).to(torch.bfloat16)
+        y_ref.backward(go_nc)
+        gw_ref = mod_nc.conv1d.weight.grad.clone()
+        gb_ref = mod_nc.conv1d.bias.grad.clone()
+
+        mod_nc.conv1d.weight.grad = None
+        mod_nc.conv1d.bias.grad = None
+        y_nc = mod_nc(x_nc_b)
+        y_nc.backward(go_nc)
+        _same_bits(y_nc, y_ref, "non-contig fallback y")
+        _same_bits(x_nc_b.grad, x_nc_a.grad, "non-contig fallback dx")
+        _same_bits(mod_nc.conv1d.weight.grad, gw_ref, "non-contig fallback dw")
+        _same_bits(mod_nc.conv1d.bias.grad, gb_ref, "non-contig fallback db")
+    finally:
+        short_conv_ops.MIN_SHORT_CONV_ELEMENTS = saved_sc
+        short_conv_ops.MIN_SHORT_CONV_NO_GRAD_ELEMENTS = saved_ng
+        torch.use_deterministic_algorithms(prev_det)
+
+    x_od = torch.randn(1, 256, 4608, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    w_od = torch.randn(4608, 4, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    y_od = short_conv_ops.short_conv_residual(x_od, w_od, None, math.sqrt(5))
+    (gx_od,) = torch.autograd.grad(
+        y_od, (x_od,), grad_outputs=torch.ones_like(y_od, requires_grad=True), create_graph=True
+    )
+    try:
+        gx_od.float().sum().backward()
+        raise AssertionError("Expected @once_differentiable RuntimeError on double backward")
+    except RuntimeError as err:
+        assert "once_differentiable" in str(err), err
+
 
 def check_memory_and_wall_time() -> None:
     """DynamicShortConvolution cuts peak memory (GC on/off) and speeds up T=1024, 8192."""

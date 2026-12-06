@@ -270,19 +270,20 @@ def _short_convolution_forward(upstream):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         seq_idx = kwargs.get("seq_idx")
         if not taps:
+            weight = self.conv1d.weight.squeeze(1)
             if (
                 cache is None
                 and conv_mask is None
-                and hidden_states.is_cuda
-                and hidden_states.numel() >= short_conv_ops.MIN_POST_CONV_ELEMENTS
-                and not torch.compiler.is_compiling()
-            ):
-                residual = hidden_states.float()
-                out = inkling2_modeling.causal_conv1d_fn(
-                    residual.transpose(1, 2), self.conv1d.weight.squeeze(1), self.conv1d.bias, seq_idx=seq_idx
+                and short_conv_ops.supports_short_conv_residual(
+                    hidden_states, weight, self.conv1d.bias, seq_idx=seq_idx
                 )
-                return short_conv_ops.conv_residual_scale(
-                    out.transpose(1, 2), residual, math.sqrt(self.conv_kernel_size + 1), hidden_states.dtype
+            ):
+                return short_conv_ops.short_conv_residual(
+                    hidden_states,
+                    weight,
+                    self.conv1d.bias,
+                    math.sqrt(self.conv_kernel_size + 1),
+                    seq_idx=seq_idx,
                 )
             return upstream(
                 self,

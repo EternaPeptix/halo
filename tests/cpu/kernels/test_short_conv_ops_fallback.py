@@ -13,11 +13,30 @@ def test_supports_refuses_cpu_meta_and_bad_shapes():
     x = torch.zeros(1, 8, 32)
     sw = torch.zeros(4, 32)
     dw = torch.zeros(1, 8, 16)
+    w_sc = torch.zeros(32, 4)
     assert not short_conv_ops.supports_dynamic_short_conv(x, sw, dw, num_heads=4, kernel_size=4)
     assert not short_conv_ops.supports_dynamic_short_conv(
         x.to("meta"), sw.to("meta"), dw.to("meta"), num_heads=4, kernel_size=4
     )
     assert not short_conv_ops.supports_dynamic_short_conv(x.half(), sw.half(), dw.half(), num_heads=4, kernel_size=4)
+    assert not short_conv_ops.supports_short_conv_residual(x, w_sc)
+    assert not short_conv_ops.supports_short_conv_residual(x.to("meta"), w_sc.to("meta"))
+    assert not short_conv_ops.supports_short_conv_residual(x.half(), w_sc.half())
+    assert not short_conv_ops.supports_short_conv_residual(torch.zeros(1, 8, 30), torch.zeros(30, 4))
+    assert not short_conv_ops.supports_short_conv_residual(torch.zeros(1, 32, 8).transpose(1, 2), w_sc)
+
+
+def test_compiling_guard_disables_triton_paths(monkeypatch):
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    x = torch.zeros(1, 8, 32)
+    sw = torch.zeros(4, 32)
+    dw = torch.zeros(1, 8, 16)
+    assert not short_conv_ops.supports_dynamic_short_conv(x, sw, dw, num_heads=4, kernel_size=4)
+    assert not short_conv_ops.supports_short_conv_residual(x, torch.zeros(32, 4))
+    conv = torch.randn(2, 5, 16)
+    res = torch.randn(2, 5, 16)
+    got = short_conv_ops.conv_residual_scale(conv, res, math.sqrt(5), torch.bfloat16)
+    assert torch.equal(got.view(torch.int16), ((conv + res) / math.sqrt(5)).to(torch.bfloat16).view(torch.int16))
 
 
 def test_cpu_fallback_matches_eager_without_triton(monkeypatch):

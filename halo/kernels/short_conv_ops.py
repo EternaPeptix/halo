@@ -4,20 +4,46 @@ and fused 4-tap forward/backward for ``DynamicShortConvolution`` (using ATen's e
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+try:
+    from causal_conv1d.causal_conv1d_interface import (
+        causal_conv1d_bwd_function as _causal_conv1d_bwd,
+    )
+    from causal_conv1d.causal_conv1d_interface import (
+        causal_conv1d_fwd_function as _causal_conv1d_fwd,
+    )
+except (ImportError, TypeError):
+    _causal_conv1d_fwd = None
+    _causal_conv1d_bwd = None
+
 BLOCK = 1024
 BLOCK_HEAD = 128
 NUM_WARPS = 4
+NUM_POST_WARPS = 8
 _FLOATS = (torch.bfloat16, torch.float32)
-# Post-conv Triton beats PyTorch pointwise add/div/cast from 64M elements up (e.g. D=4608 at 4k x 6 / 16k+).
-MIN_POST_CONV_ELEMENTS = 64 * 1024 * 1024
+# Post-conv Triton beats PyTorch pointwise add/div/cast from 16M elements up (e.g. D=4608 at 4k+).
+MIN_POST_CONV_ELEMENTS = 16 * 1024 * 1024
+# Fused pre/post short-conv autograd beats upstream from 32M elements up in grad mode, and 1M in no_grad.
+MIN_SHORT_CONV_ELEMENTS = 32 * 1024 * 1024
+MIN_SHORT_CONV_NO_GRAD_ELEMENTS = 1024 * 1024
 # DynamicShortConv fused kernel beats PyTorch pad/unfold/flip/sum from 512K elements up (T >= 512 at D=1024).
 MIN_DYN_CONV_ELEMENTS = 512 * 1024
+_post_conv_ck_cache: dict[tuple[int, torch.dtype], tuple[Any, Any, Any, Any]] = {}
+
+
+@triton.jit(do_not_specialize=["n_elts"])
+def _cast_fp32_kernel(src_ptr, dst_ptr, n_elts, BLOCK: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elts
+    x = tl.load(src_ptr + offs, mask=mask).to(tl.float32)
+    tl.store(dst_ptr + offs, x, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_elts", "inv_scale"])
@@ -39,24 +65,80 @@ def _post_conv_bwd_kernel(dy_ptr, dconv_ptr, n_elts, inv_scale, BLOCK: tl.conste
     tl.store(dconv_ptr + offs, dy * inv_scale, mask=mask)
 
 
+@triton.jit(do_not_specialize=["n_elts"])
+def _add_cast_kernel(a_ptr, b_ptr, out_ptr, n_elts, BLOCK: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elts
+    a = tl.load(a_ptr + offs, mask=mask)
+    b = tl.load(b_ptr + offs, mask=mask)
+    tl.store(out_ptr + offs, (a + b).to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def _get_post_conv_kernels(device: torch.device, out_dtype: torch.dtype) -> tuple[Any, Any, Any, Any]:
+    dev_idx = 0 if device.index is None else device.index
+    key = (dev_idx, out_dtype)
+    cached = _post_conv_ck_cache.get(key)
+    if cached is not None:
+        return cached
+    with torch.cuda.device(device):
+        out_dummy = torch.empty(1, device=device, dtype=out_dtype)
+        fp32_dummy = torch.empty(1, device=device, dtype=torch.float32)
+        cast_ck = (
+            _cast_fp32_kernel.warmup(out_dummy, fp32_dummy, 1, BLOCK=BLOCK, num_warps=NUM_POST_WARPS, grid=(1,))
+            if out_dtype != torch.float32
+            else None
+        )
+        post_fwd_ck = _post_conv_fwd_kernel.warmup(
+            fp32_dummy,
+            fp32_dummy,
+            out_dummy,
+            1,
+            1.0,
+            BLOCK=BLOCK,
+            num_warps=NUM_POST_WARPS,
+            enable_fp_fusion=False,
+            grid=(1,),
+        )
+        post_bwd_ck = _post_conv_bwd_kernel.warmup(
+            out_dummy,
+            fp32_dummy,
+            1,
+            1.0,
+            BLOCK=BLOCK,
+            num_warps=NUM_POST_WARPS,
+            enable_fp_fusion=False,
+            grid=(1,),
+        )
+        add_cast_ck = _add_cast_kernel.warmup(
+            fp32_dummy,
+            fp32_dummy,
+            out_dummy,
+            1,
+            BLOCK=BLOCK,
+            num_warps=NUM_POST_WARPS,
+            enable_fp_fusion=False,
+            grid=(1,),
+        )
+        for ck in (cast_ck, post_fwd_ck, post_bwd_ck, add_cast_ck):
+            if ck is not None:
+                ck._init_handles()
+    kernels = (cast_ck, post_fwd_ck, post_bwd_ck, add_cast_ck)
+    _post_conv_ck_cache[key] = kernels
+    return kernels
+
+
 class _PostConvScale(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx, conv_btd: torch.Tensor, res_fp32: torch.Tensor, scale: float, out_dtype: torch.dtype
     ) -> torch.Tensor:
         c = conv_btd.contiguous()
+        r = res_fp32.contiguous()
         inv_scale = float(1.0 / scale)
         out = torch.empty(c.shape, device=c.device, dtype=out_dtype)
-        _post_conv_fwd_kernel[(triton.cdiv(c.numel(), BLOCK),)](
-            c,
-            res_fp32.contiguous(),
-            out,
-            c.numel(),
-            inv_scale,
-            BLOCK=BLOCK,
-            num_warps=NUM_WARPS,
-            enable_fp_fusion=False,
-        )
+        _, post_fwd_ck, _, _ = _get_post_conv_kernels(c.device, out_dtype)
+        post_fwd_ck[(triton.cdiv(c.numel(), BLOCK), 1, 1)](c, r, out, c.numel(), inv_scale)
         ctx.inv_scale = inv_scale
         ctx.shape = c.shape
         return out
@@ -66,9 +148,8 @@ class _PostConvScale(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         dy = grad_out.contiguous()
         d_both = torch.empty(ctx.shape, device=dy.device, dtype=torch.float32)
-        _post_conv_bwd_kernel[(triton.cdiv(dy.numel(), BLOCK),)](
-            dy, d_both, dy.numel(), ctx.inv_scale, BLOCK=BLOCK, num_warps=NUM_WARPS, enable_fp_fusion=False
-        )
+        _, _, post_bwd_ck, _ = _get_post_conv_kernels(dy.device, dy.dtype)
+        post_bwd_ck[(triton.cdiv(dy.numel(), BLOCK), 1, 1)](dy, d_both, dy.numel(), ctx.inv_scale)
         return d_both, d_both, None, None
 
 
@@ -90,12 +171,119 @@ def conv_residual_scale(
         inv_scale = float(1.0 / scale)
         out = torch.empty(conv_btd.shape, device=conv_btd.device, dtype=out_dtype)
         c = conv_btd.contiguous()
-        _post_conv_fwd_kernel[(triton.cdiv(c.numel(), BLOCK),)](
-            c, residual_fp32.contiguous(), out, c.numel(), inv_scale,
-            BLOCK=BLOCK, num_warps=NUM_WARPS, enable_fp_fusion=False,
-        )  # fmt: skip
+        _, post_fwd_ck, _, _ = _get_post_conv_kernels(c.device, out_dtype)
+        post_fwd_ck[(triton.cdiv(c.numel(), BLOCK), 1, 1)](c, residual_fp32.contiguous(), out, c.numel(), inv_scale)
         return out
     return ((conv_btd + residual_fp32) / scale).to(out_dtype)
+
+
+def _run_short_conv_fwd(
+    x_btd: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    seq_idx: torch.Tensor | None,
+    inv_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    xc = x_btd.contiguous()
+    n = xc.numel()
+    gx = triton.cdiv(n, BLOCK)
+    cast_ck, post_fwd_ck, _, _ = _get_post_conv_kernels(xc.device, xc.dtype)
+    if cast_ck is not None:
+        res = torch.empty(xc.shape, device=xc.device, dtype=torch.float32)
+        cast_ck[(gx, 1, 1)](xc, res, n)
+    else:
+        res = xc
+    x_bdt = res.transpose(1, 2)
+    w_c = weight.contiguous()
+    bias_c = bias.contiguous() if bias is not None else None
+    seq_c = seq_idx.contiguous() if seq_idx is not None else None
+    conv_bdt = _causal_conv1d_fwd(x_bdt, w_c, bias_c, seq_c, None, None, False)
+    out = torch.empty(xc.shape, device=xc.device, dtype=xc.dtype)
+    post_fwd_ck[(gx, 1, 1)](conv_bdt.transpose(1, 2), res, out, n, inv_scale)
+    return out, x_bdt, w_c, bias_c, seq_c
+
+
+class _ShortConvResidual(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x_btd: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        seq_idx: torch.Tensor | None,
+        inv_scale: float,
+    ) -> torch.Tensor:
+        out, x_bdt, w_c, bias_c, seq_c = _run_short_conv_fwd(x_btd, weight, bias, seq_idx, inv_scale)
+        ctx.save_for_backward(x_bdt, w_c, bias_c, seq_c)
+        ctx.inv_scale = inv_scale
+        ctx.in_dtype = x_btd.dtype
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x_bdt, w_c, bias_c, seq_c = ctx.saved_tensors
+        dy = grad_out.contiguous()
+        n = dy.numel()
+        gx = triton.cdiv(n, BLOCK)
+        _, _, post_bwd_ck, _ = _get_post_conv_kernels(dy.device, dy.dtype)
+        d_both = torch.empty(dy.shape, device=dy.device, dtype=torch.float32)
+        post_bwd_ck[(gx, 1, 1)](dy, d_both, n, ctx.inv_scale)
+        dx_bdt, dw, db, _ = _causal_conv1d_bwd(
+            x_bdt, w_c, bias_c, d_both.transpose(1, 2), seq_c, None, None, None, False, False
+        )
+        _, _, _, add_cast_ck = _get_post_conv_kernels(dy.device, ctx.in_dtype)
+        dx_btd = torch.empty(dy.shape, device=dy.device, dtype=ctx.in_dtype)
+        add_cast_ck[(gx, 1, 1)](dx_bdt.transpose(1, 2), d_both, dx_btd, n)
+        return dx_btd, dw, db if bias_c is not None and ctx.needs_input_grad[2] else None, None, None
+
+
+def supports_short_conv_residual(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    seq_idx: torch.Tensor | None = None,
+) -> bool:
+    """Whether ``short_conv_residual`` handles this CUDA short convolution without falling back."""
+    if not (
+        not torch.compiler.is_compiling()
+        and _causal_conv1d_fwd is not None
+        and _causal_conv1d_bwd is not None
+        and hidden_states.is_cuda
+        and weight.is_cuda
+        and hidden_states.ndim == 3
+        and hidden_states.is_contiguous()
+        and hidden_states.shape[-1] % 8 == 0
+        and weight.ndim == 2
+        and weight.shape[0] == hidden_states.shape[-1]
+        and weight.shape[-1] in (2, 3, 4)
+        and hidden_states.dtype in _FLOATS
+        and weight.dtype in _FLOATS
+        and (bias is None or (bias.is_cuda and bias.dtype in _FLOATS))
+        and (seq_idx is None or seq_idx.is_cuda)
+    ):
+        return False
+    if MIN_POST_CONV_ELEMENTS == 0:
+        return True
+    has_grad = torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (hidden_states, weight, bias)
+    )
+    threshold = MIN_SHORT_CONV_ELEMENTS if has_grad else MIN_SHORT_CONV_NO_GRAD_ELEMENTS
+    return hidden_states.numel() >= threshold
+
+
+def short_conv_residual(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    scale: float,
+    seq_idx: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Bit-exact ``((causal_conv1d(x.float()) + x.float()) / scale).to(x.dtype)`` with fused pre/post kernels."""
+    inv_scale = float(1.0 / scale)
+    if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (hidden_states, weight, bias)):
+        return _ShortConvResidual.apply(hidden_states, weight, bias, seq_idx, inv_scale)
+    return _run_short_conv_fwd(hidden_states, weight, bias, seq_idx, inv_scale)[0]
 
 
 @triton.jit(do_not_specialize=["B", "T", "H", "Dh", "scale"])
@@ -329,6 +517,7 @@ def warm_short_conv_kernels(device: torch.device, dtype: torch.dtype) -> None:
     """Compile all post-conv and 4-tap dynamic short-conv forward/backward binaries for ``dtype``."""
     if device.type != "cuda" or dtype not in _FLOATS:
         return
+    _get_post_conv_kernels(device, dtype)
     conv = torch.zeros(1, 4, 16, device=device, dtype=torch.float32, requires_grad=True)
     res = torch.zeros(1, 4, 16, device=device, dtype=torch.float32, requires_grad=True)
     _PostConvScale.apply(conv, res, math.sqrt(5), dtype).float().sum().backward()
