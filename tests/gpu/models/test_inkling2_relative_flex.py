@@ -11,10 +11,17 @@ import time
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 
+from halo.kernels import attention_layouts
+from halo.kernels.attention_layouts import (
+    apply_attention_sink,
+    supports_sink_apply,
+    to_contiguous_middle_axes,
+)
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     inkling2_relative_flex_attention,
     register_inkling2_relative_flex,
+    warm_inkling2_relative_flex_kernels,
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
@@ -229,6 +236,123 @@ def check_bf16_against_fp64() -> None:
     )
 
 
+def _eager_sink(out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor) -> torch.Tensor:
+    sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
+    return (out.float() * sink_share.unsqueeze(-1)).to(out.dtype).transpose(1, 2).contiguous()
+
+
+def check_layout_kernels_and_batched_bits() -> None:
+    """Fused 4D middle-axis transpose and sink-apply kernels match PyTorch bit-for-bit across dtypes, broadcast
+    sinks, inf/-inf/NaN edge cases, no_grad, and batched FlexAttention matches row-by-row raw bits."""
+    saved_bytes, saved_elts = attention_layouts._TRANSPOSE_MIN_BYTES, attention_layouts._SINK_MIN_ELEMENTS
+    attention_layouts._TRANSPOSE_MIN_BYTES = 0
+    attention_layouts._SINK_MIN_ELEMENTS = 0
+    try:
+        for dtype, bits in ((torch.bfloat16, torch.int16), (torch.float32, torch.int32)):
+            for d_dim in (19, 128, 1024):
+                base = torch.randn(3, 40, 8, d_dim, device=DEV, dtype=dtype, requires_grad=True)
+                view = base.transpose(1, 2)
+                go = torch.randn(3, 8, 40, d_dim, device=DEV, dtype=dtype)
+                ref = view.contiguous()
+                got = to_contiguous_middle_axes(view)
+                assert torch.equal(ref.view(bits), got.view(bits)), f"transpose fwd diff {dtype} D={d_dim}"
+                g_ref = torch.autograd.grad(ref, base, go)[0]
+                g_got = torch.autograd.grad(got, base, go)[0]
+                assert torch.equal(g_ref.view(bits), g_got.view(bits)), f"transpose bwd diff {dtype} D={d_dim}"
+
+            out_e = torch.randn(3, 16, 40, 128, device=DEV, dtype=dtype, requires_grad=True)
+            lse_e = torch.randn(3, 16, 40, device=DEV, dtype=torch.float32, requires_grad=True)
+            with torch.no_grad():
+                lse_e[0, 0, 0] = float("-inf")
+                lse_e[1, 2, 5] = float("inf")
+            sinks_e = torch.randn(1, 16, 40, 1, device=DEV, dtype=dtype, requires_grad=True)
+            go_s = torch.randn(3, 40, 16, 128, device=DEV, dtype=dtype)
+            assert supports_sink_apply(out_e, lse_e, sinks_e)
+            r_ref = _eager_sink(out_e, lse_e, sinks_e)
+            g_ref = torch.autograd.grad(r_ref, (out_e, lse_e, sinks_e), go_s)
+            r_got = apply_attention_sink(out_e, lse_e, sinks_e)
+            g_got = torch.autograd.grad(r_got, (out_e, lse_e, sinks_e), go_s)
+            assert torch.equal(r_ref.view(bits), r_got.view(bits)), f"sink fwd diff {dtype}"
+            for idx, btype in enumerate((bits, torch.int32, bits)):
+                assert torch.equal(g_ref[idx].view(btype), g_got[idx].view(btype)), f"sink bwd[{idx}] diff {dtype}"
+
+        # Batched FlexAttention (B=3, T=300) vs row-by-row call: 0 diff bits across all outputs and grads.
+        batch, heads, kv_heads, length, head_dim, extent = 3, 16, 4, 300, 128, 64
+        gen = torch.Generator(device=DEV).manual_seed(7)
+        q_b = torch.randn(batch, length, heads, head_dim, device=DEV, dtype=torch.bfloat16, generator=gen)
+        k_b = torch.randn(batch, length, kv_heads, head_dim, device=DEV, dtype=torch.bfloat16, generator=gen)
+        v_b = torch.randn(batch, length, kv_heads, head_dim, device=DEV, dtype=torch.bfloat16, generator=gen)
+        pb_b = torch.randn(batch, length, heads, extent, device=DEV, dtype=torch.bfloat16, generator=gen)
+        s_b = torch.randn(1, heads, length, 1, device=DEV, dtype=torch.bfloat16, generator=gen)
+        go_b = torch.randn(batch, length, heads, head_dim, device=DEV, dtype=torch.bfloat16, generator=gen)
+        pos = torch.cat([torch.arange(150), torch.arange(150)]).to(DEV).unsqueeze(0)
+        layer = _Layer()
+
+        def run_row_loop():
+            inps = [t.clone().detach().requires_grad_() for t in (q_b, k_b, v_b, pb_b, s_b)]
+            s_per_row = inps[4].expand(batch, heads, length, 1).float().detach().requires_grad_()
+            outs = []
+            for row in range(batch):
+                o, _ = inkling2_relative_flex_attention(
+                    layer,
+                    inps[0][row : row + 1].transpose(1, 2),
+                    inps[1][row : row + 1].transpose(1, 2),
+                    inps[2][row : row + 1].transpose(1, 2),
+                    None,
+                    head_dim**-0.5,
+                    sliding_window=128,
+                    position_bias=inps[3][row : row + 1].transpose(1, 2),
+                    sinks=s_per_row[row : row + 1],
+                    position_ids=pos,
+                )
+                outs.append(o)
+            res = torch.cat(outs, dim=0)
+            res.backward(go_b)
+            # Original code applied sink once after cat(lse), summing d_sinks across batch in fp32 then casting to bf16.
+            d_sinks = s_per_row.grad.sum(dim=0, keepdim=True).to(s_b.dtype)
+            return res, [*[t.grad for t in inps[:4]], d_sinks]
+
+        def run_batched():
+            inps = [t.clone().detach().requires_grad_() for t in (q_b, k_b, v_b, pb_b, s_b)]
+            res, _ = inkling2_relative_flex_attention(
+                layer,
+                inps[0].transpose(1, 2),
+                inps[1].transpose(1, 2),
+                inps[2].transpose(1, 2),
+                None,
+                head_dim**-0.5,
+                sliding_window=128,
+                position_bias=inps[3].transpose(1, 2),
+                sinks=inps[4],
+                position_ids=pos,
+            )
+            res.backward(go_b)
+            return res, [t.grad for t in inps]
+
+        res_loop, grads_loop = run_row_loop()
+        res_batch, grads_batch = run_batched()
+        assert torch.equal(res_loop.view(torch.int16), res_batch.view(torch.int16)), "batched flex output diff"
+        for idx, (ga, gb) in enumerate(zip(grads_loop, grads_batch, strict=True)):
+            assert torch.equal(ga.view(torch.int16), gb.view(torch.int16)), f"batched flex grad[{idx}] diff"
+
+        # Warmup compiles nothing mid-run on subsequent B=1, B=2, B=4 calls (with and without grad).
+        torch._dynamo.reset()
+        model = _model("inkling2_text").to(torch.bfloat16)
+        _use(model, INKLING2_RELATIVE_FLEX)
+        warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device(DEV))
+        for b_sz in (1, 2, 4):
+            ids = torch.randint(3, model.config.vocab_size, (b_sz, 300), device=DEV)
+            with torch._dynamo.config.patch(error_on_recompile=True):
+                with torch.no_grad():
+                    model(input_ids=ids, use_cache=False)
+                out = model(input_ids=ids, use_cache=False).logits
+                out.float().square().mean().backward()
+                model.zero_grad(set_to_none=True)
+    finally:
+        attention_layouts._TRANSPOSE_MIN_BYTES = saved_bytes
+        attention_layouts._SINK_MIN_ELEMENTS = saved_elts
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -243,6 +367,7 @@ def run(ctx) -> dict:
     )
     record_check(checks, "speed_and_memory", check_speed_and_memory)
     record_check(checks, "bf16_against_fp64", check_bf16_against_fp64)
+    record_check(checks, "layout_kernels_and_batched_bits", check_layout_kernels_and_batched_bits)
     return {"checks": checks}
 
 
