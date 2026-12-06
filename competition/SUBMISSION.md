@@ -15,30 +15,46 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Halo decodes each frozen NVFP4 or MXFP8 expert bank to bf16 before every expert matmul: in the forward pass, when
-gradient checkpointing recomputes it, and in the backward pass. The fused kernel in
-`halo/kernels/lowp/dequant_triton.py` launched one Triton program per row and 256 columns and wrote at about
-980 GB/s on a B300, against about 3,330 GB/s for a plain copy of the same size. Each program now decodes 4 rows and
-up to 9 chunks of 256 columns in a loop on 2 warps, and the launcher caches the chunk count per `K`. The output is
-bit-identical to the shipped kernel.
+Three kernels in the Inkling 2 training step change. Each is bit-identical to the path it replaces.
+
+- **Frozen-bank dequantization.** Halo decodes each frozen NVFP4 or MXFP8 expert bank to bf16 before every expert
+  matmul: in the forward pass, when gradient checkpointing recomputes it, and in the backward pass. The fused kernel
+  in `halo/kernels/lowp/dequant_triton.py` launched one Triton program per row and 256 columns. Each program now
+  decodes 4 rows and up to 9 chunks of 256 columns in a loop on 2 warps.
+- **Softcapped SwiGLU.** The expert activation ran as about ten eager fp32 elementwise kernels.
+  `halo/kernels/softcapped_swiglu.py` is one Triton forward kernel and one backward kernel that mirror the eager
+  module and its autograd one operation at a time.
+- **Block residual norm.** The block attention residual's RMS norm ran as separate eager passes over the stacked
+  block states. `halo/kernels/block_residual.py` fuses its elementwise passes into three Triton kernels and leaves
+  every reduction and both matmuls to the same torch calls.
 
 ## Result
 
 The reference row has not been measured yet, so `result` in the manifest is empty and this section holds
-kernel-only timings. They are medians from `competition/bench/dequant_bench.py` on one B300 with Triton 3.6.0 and
-torch 2.11.0 in image 1.3.0.
+kernel-only timings. They are medians on one B300 with Triton 3.6.0 and torch 2.11.0 in image 1.3.0.
 
-| Bank | Format | Shipped kernel | This kernel |
+| Kernel | Case | Existing path | This branch |
 |---|---|---|---|
-| 96 experts `[4608, 4608]` | NVFP4 | 4.115 ms | 1.166 ms |
-| 96 experts `[4608, 4608]` | MXFP8 | 4.113 ms | 0.959 ms |
-| 16 experts `[4608, 4608]` | NVFP4 | 0.694 ms | 0.211 ms |
-| 16 experts `[4608, 4608]` | MXFP8 | 0.696 ms | 0.174 ms |
+| Dequantization | 96 experts `[4608, 4608]`, NVFP4 | 4.115 ms | 1.166 ms |
+| Dequantization | 96 experts `[4608, 4608]`, MXFP8 | 4.113 ms | 0.959 ms |
+| Softcapped SwiGLU, forward plus backward | 8,192 rows, width 2304, bf16 | 0.878 ms | 0.242 ms |
+| Softcapped SwiGLU, forward plus backward | 262,144 rows, width 2304, bf16 | 25.4 ms | 3.68 ms |
+| Block residual, forward plus backward | 8,192 tokens, 8 blocks, 3 queries | 14.88 ms | 9.82 ms |
 
-On one H100 the 96-expert NVFP4 bank takes 1.976 ms against 4.817 ms.
+The dequantization timings come from `competition/bench/dequant_bench.py`. On one H100 the 96-expert NVFP4 bank
+takes 1.976 ms against 4.817 ms. The SwiGLU call's peak memory at 8,192 rows falls from 684 MiB to 108 MiB, and the
+block residual call's peak above its inputs from 8.02 GiB to 5.49 GiB.
 
-I compared the raw 16-bit outputs of both kernels on a B300 and on an H100, 489,372,160 elements on each, and no
-element differed. `tests/gpu/kernels/test_frozen_bank_fused_dequant.py` passes on both.
+I compared raw bit patterns in every case and no element differed:
+
+- dequantization on 489,372,160 elements, on a B300 and on an H100;
+- the SwiGLU forward on all 2^32 pairs of bf16 inputs and its backward on 77.3 billion triples of gate, up and
+  upstream gradient, on a B300 and on an H100;
+- the block residual's output and every gradient on 243,086,250,480 elements on a B300, as shipped and again with
+  its size rule off.
+
+The GPU tests `tests/gpu/kernels/test_frozen_bank_fused_dequant.py`, `test_softcapped_swiglu.py` and
+`test_block_residual_kernels.py` pass on a B300.
 
 ## How to reproduce
 
@@ -47,7 +63,7 @@ element differed. `tests/gpu/kernels/test_frozen_bank_fused_dequant.py` passes o
 # inkling2-small-sft-lora-ep4, once the row has been measured.
 ```
 
-The row needs 4 GPUs. No GPU type or run time is recorded yet. The kernel-only timings above come from
+The row needs 4 GPUs. No GPU type or run time is recorded yet. The dequantization timings above come from
 `python competition/bench/dequant_bench.py prod` on one GPU in the Halo image.
 
 ## What it builds on
@@ -56,12 +72,21 @@ Nothing.
 
 ## Limits
 
-- The decode is a fixed cost per layer and step, so short sequences gain most and long sequences least. Its share
-  of a training step is not measured yet.
+- The effect on a training step is not measured yet. The decode is a fixed cost per layer and step, so short
+  sequences gain most from it and long sequences least.
 - A bank of about 64 rows or fewer decodes slower than before: 8 experts of 2 rows at `K = 4608` take
-  4.73 microseconds of GPU time against 1.40. No shipped model has one.
-- Not tested on RTX 6000 PRO or on a Triton version other than 3.6.0.
-- A bank whose `K` is not a multiple of 256 still takes the eager path, as before.
+  4.73 microseconds of GPU time against 1.40. No shipped model has one. A bank whose `K` is not a multiple of 256
+  still takes the eager path, as before.
+- The fused SwiGLU matches torch's CUDA `tanh` and `exp` bit for bit in image 1.3.0, which its GPU test asserts.
+  Another torch or Triton version must pass that test again. At expert-parallel size 1 the kernel is not warmed at
+  load and compiles on the first step.
+- The block residual kernels run only when the stacked tensor has at least 8192 x 4608 elements, which is
+  tokens x (blocks + 1) >= 8192 at Inkling-2-Small's width. A smaller input runs the eager function, so at
+  1,024 tokens in one row only the calls with 7 or more blocks are fused. The kernels also hand to the eager
+  function on CPU, for other dtypes and norm classes, and under `torch_compile`.
+- After the last change to the block residual's size rule its full bit comparison ran on a B300 only. On an H100
+  an independent review ran it before that change. Nothing is tested on RTX 6000 PRO or on a Triton version other
+  than 3.6.0.
 
 ## Acknowledgment
 
