@@ -15,24 +15,27 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Four changes in the Inkling 2 training step land here. Each is bit-identical to the path it replaces.
+Five changes in the Inkling 2 training step land here. Each is bit-identical to the path it replaces.
 
-- **Frozen-bank dequantization.** Halo decodes each frozen NVFP4 or MXFP8 expert bank to bf16 before every expert
+- **Frozen-bank dequantization:** Halo decodes each frozen NVFP4 or MXFP8 expert bank to bf16 before every expert
   matmul: in the forward pass, when gradient checkpointing recomputes it, and in the backward pass. The fused kernel
   in `halo/kernels/lowp/dequant_triton.py` launched one Triton program per row and 256 columns. Each program now
   widens loads to 512 columns where `K` divides 512 and decodes NVFP4 nibble pairs on Blackwell (`sm >= 10`) via
   `cvt.rn.f16x2.e2m1x2`.
-- **Softcapped SwiGLU.** The expert activation ran as about ten eager fp32 elementwise kernels.
+- **Softcapped SwiGLU:** The expert activation ran as about ten eager fp32 elementwise kernels.
   `halo/kernels/softcapped_swiglu.py` is one Triton forward kernel and one backward kernel that mirror the eager
   module and its autograd one operation at a time.
-- **Block residual norm and single-query attend.** The block attention residual's RMS norm ran as separate eager passes
+- **Block residual norm and single-query attend:** The block attention residual's RMS norm ran as separate eager passes
   over the stacked block states, and its backward ran two `K=1` FP32 GEMMs through cuBLAS.
   `halo/kernels/block_residual.py` fuses the norm's elementwise passes into three Triton kernels and fuses the
   single-query backward stack reduction into `_attend_k1_bwd_kernel`, leaving every forward matmul and reduction on
   the same torch calls.
-- **Batched relative FlexAttention and layout kernels.** `halo/models/attention/inkling2_relative_flex.py` batches
+- **Batched relative FlexAttention and layout kernels:** `halo/models/attention/inkling2_relative_flex.py` batches
   FlexAttention and its `BlockMask` across rows instead of looping row by row. `halo/kernels/attention_layouts.py`
   fuses packed 64-bit middle-axis transposes (`>= 24 MiB`) and sink scaling with output transpose (`>= 12M` elements).
+- **Fused logit softcap:** `halo/kernels/logit_softcap.py` fuses `tanh(x / softcap) * softcap` and its backward across
+  `fp32`, `bf16` and `fp16` (`>= 32M` elements) via a shared `HeadTransform` in `halo/models/head_transform.py`,
+  saving only the input tensor instead of holding intermediate `tanh` and scaled tensors across the vocabulary.
 
 ## Result
 
@@ -49,10 +52,13 @@ kernel-only timings. They are medians on one B300 with Triton 3.6.0 and torch 2.
 | Block residual, forward plus backward | 8,192 tokens, 8 blocks, 1 query | 5.918 ms | 3.839 ms |
 | Relative FlexAttention, forward plus backward | 16x1024 sliding window | 50.448 ms | 16.843 ms |
 | Relative FlexAttention, forward plus backward | 6x4096 full attention | 82.989 ms | 60.874 ms |
+| Logit softcap, forward plus backward | 8,192 x 200,058, fp32 | 12.238 ms | 4.850 ms |
+| Logit softcap, forward plus backward | 16,384 x 200,058, fp32 | 24.617 ms | 9.715 ms |
 
 The dequantization timings come from `competition/bench/dequant_bench.py`. On one H100 the 96-expert NVFP4 bank
-takes 1.976 ms against 4.817 ms. The SwiGLU call's peak memory at 8,192 rows falls from 684 MiB to 108 MiB, and the
-block residual call's peak above its inputs from 8.02 GiB to 5.49 GiB.
+takes 1.976 ms against 4.817 ms. The SwiGLU call's peak memory at 8,192 rows falls from 684 MiB to 108 MiB, the block
+residual call's peak above its inputs from 8.02 GiB to 5.49 GiB, and the logit softcap call's peak memory from
+36.63 GiB to 24.42 GiB at 8,192 rows (73.27 GiB to 48.84 GiB at 16,384 rows).
 
 I compared raw bit patterns in every case and no element differed:
 
@@ -62,10 +68,11 @@ I compared raw bit patterns in every case and no element differed:
 - the block residual's output and every gradient on 243,086,250,480 elements on a B300, plus 1,539,682,214 elements
   for single-query attend backward;
 - layout and sink kernels on 662,855,552 elements and batched FlexAttention outputs and gradients on 2,216,006,144
-  elements on a B300.
+  elements on a B300;
+- logit softcap outputs and gradients across `fp32`, `bf16` and `fp16` on 225,751,040 elements on a B300.
 
 The GPU tests `tests/gpu/kernels/test_frozen_bank_fused_dequant.py`, `test_softcapped_swiglu.py`,
-`test_block_residual_kernels.py`, `tests/gpu/models/test_inkling2_block_residual.py` and
+`test_block_residual_kernels.py`, `test_logit_softcap.py`, `tests/gpu/models/test_inkling2_block_residual.py` and
 `test_inkling2_relative_flex.py` pass on a B300.
 
 ## How to reproduce
@@ -98,6 +105,8 @@ Nothing.
   fuse. Both hand to the eager function on CPU, for other dtypes and norm classes, and under `torch_compile`.
 - The layout transpose kernel runs on 4D middle-axis views from 24 MiB up, and fused sink scaling runs from 12M
   elements up. Smaller shapes run PyTorch to avoid launch overhead.
+- Logit softcap fuses for CUDA tensors from 32M elements up across `fp32`, `bf16` and `fp16`. Smaller tensors, CPU
+  tensors, other dtypes and `torch_compile` regions run PyTorch.
 - After the last changes the full bit comparisons ran on a B300 only. On an H100 independent reviews ran the
   earlier dequantization and block-residual norm comparisons before those changes. Nothing is tested on RTX 6000 PRO
   or on a Triton version other than 3.6.0.
