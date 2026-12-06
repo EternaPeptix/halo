@@ -35,6 +35,7 @@ _NORM_CLASSES = (inkling2_modeling.Inkling2UnweightedRMSNorm, inkling2_loop_mode
 _BLOCK_RESIDUAL_CLASSES = (
     inkling2_modeling.Inkling2BlockAttentionResidual,
     inkling2_loop_modeling.Inkling2LoopBlockAttentionResidual,
+    inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual,
 )
 _SOFTCAP_CLASSES = (inkling2_modeling.Inkling2Softcap, inkling2_loop_modeling.Inkling2LoopSoftcap)
 _GATE_CLASSES = (
@@ -97,17 +98,19 @@ def _attend(self, stacked_states):
     return _attend_eager(self, stacked_states)
 
 
+def _normalized_block_states(self, block_states, partial_block_states):
+    if isinstance(self.norm, _NORM_CLASSES) and block_residual.supports(block_states, partial_block_states):
+        return block_residual.normalized_states(block_states, partial_block_states, self.norm.eps)
+    return self.norm(torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float())
+
+
 def _block_attention_residual_forward(self, block_states, partial_block_states):
     """The eager residual with its norm's elementwise passes and single-query backward fused on CUDA, bit for bit: each
     triton kernel applies the eager path's operations, order and roundings, while small-state norms stay on PyTorch so
     the norm only fuses above its launch-overhead bound."""
     if not isinstance(self.norm, _NORM_CLASSES):
         return _block_attention_residual_eager(self, block_states, partial_block_states)
-    if block_residual.supports(block_states, partial_block_states):
-        stacked_states = block_residual.normalized_states(block_states, partial_block_states, self.norm.eps)
-    else:
-        stacked_states = self.norm(torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float())
-    return _attend(self, stacked_states)
+    return _attend(self, _normalized_block_states(self, block_states, partial_block_states))
 
 
 def _gated_output_projection_forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -137,8 +140,7 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
-    stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
-    stacked_states = self.norm(stacked_states)
+    stacked_states = _normalized_block_states(self, block_states, partial_block_states)
     hidden_size = stacked_states.shape[-1]
     queries = self.query[loop_layer_idx].float()
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]

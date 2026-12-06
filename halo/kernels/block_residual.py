@@ -5,6 +5,8 @@ bit-identical to it."""
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -14,15 +16,12 @@ from torch.autograd.function import once_differentiable
 BLOCK = 1024
 NUM_WARPS = 4
 _FLOATS = (torch.float32, torch.bfloat16)
-# Below this many elements in the stacked ``[..., nb + 1, hidden]`` fp32 tensor (``tokens * (nb + 1) < 8192`` at width
-# 4608) the eager function runs, with or without gradients: three launches and the autograd Function cost 15-60 us of
-# host time per call, which a small input does not win back. Measured at width 4608, wall time of one call, fused /
-# eager, as ``tokens * (nb + 1)``: the review's tables have forward with backward above 1.0 up to 3072 and at most 0.88
-# (B300) / 0.87 (H100) from 4096 to 8192, and no-grad forwards at most 0.96 there; a second B300 run had one-query
-# forwards at 1.12-1.21 for 4096-5120 and 1.00 at 6144 (0.74 at 9216), and a third, on a busy host, forward with
-# backward at 4100 (3 queries, 3 blocks, 1,025 tokens) at 1.084. The bound is the one no measurement exceeds 1.0 above.
-# Both paths are bit-identical, so the switch changes no result.
-MIN_STACKED_ELEMENTS = 8192 * 4608
+# Below these stacked element counts (at width 4608), the eager function runs: with gradients enabled, fused norm +
+# backward beats eager across every query/block shape from ``6144 * 4608`` up; without gradients (or when neither
+# input requires grad), the direct in-place ``no_grad`` path skips ``Function.apply`` and ``empty_like`` and beats
+# eager from ``4096 * 4608`` up. Both paths are bit-identical.
+MIN_STACKED_ELEMENTS = 6144 * 4608
+MIN_NO_GRAD_STACKED_ELEMENTS = 4096 * 4608
 # Below this many token-state rows (``rows * (nb + 1) < 4096``, e.g. 1,024 tokens with 1-2 finished blocks) the
 # fused single-query backward launch does not beat two small PyTorch calls in wall time, so ``supports_single_query_attend``
 # keeps eager; from 4,096 rows up (1,024 tokens x 3+ blocks, and all >=2,048 tokens) it wins across all widths.
@@ -59,13 +58,14 @@ def _backward_kernel(
     grad_ptr,
     x_ptr,
     rstd_ptr,
-    mean_grad_ptr,
+    rstd_grad_ptr,
     grad_blocks_ptr,
     grad_partial_ptr,
     nb,
     need_blocks,
     need_partial,
     hidden,
+    inv_hidden,
     BLOCK: tl.constexpr,
 ):
     # dx = g * r + (dvar / H) * (2 * x): the eager graph's two paths to x, added; then each state's slice cast to its
@@ -78,9 +78,10 @@ def _backward_kernel(
     s = state_row - row * n_states
     g = tl.load(grad_ptr + state_row * hidden + cols, mask=in_col, other=0.0)
     x = tl.load(x_ptr + state_row * hidden + cols, mask=in_col, other=0.0)
-    via_scale = g * tl.load(rstd_ptr + state_row)
-    via_square = tl.load(mean_grad_ptr + state_row) * (2.0 * x)
-    dx = via_scale + via_square
+    r = tl.load(rstd_ptr + state_row)
+    rg = tl.load(rstd_grad_ptr + state_row)
+    mean_grad = (-0.5 * rg * ((r * r) * r)) * inv_hidden
+    dx = g * r + mean_grad * (2.0 * x)
     if need_blocks:
         tl.store(
             grad_blocks_ptr + (row * nb + s) * hidden + cols,
@@ -95,8 +96,13 @@ def _backward_kernel(
 
 def supports(block_states: torch.Tensor, partial: torch.Tensor) -> bool:
     """Whether the kernels take these inputs and win on them: CUDA bf16 / fp32 states, ``[..., nb, hidden]`` and
-    ``[..., hidden]``, a stacked tensor of at least ``MIN_STACKED_ELEMENTS``, outside ``torch.compile``, where the
-    eager function runs."""
+    ``[..., hidden]``, above ``MIN_STACKED_ELEMENTS`` (with gradients) or ``MIN_NO_GRAD_STACKED_ELEMENTS`` (without),
+    outside ``torch.compile``, where the eager function runs."""
+    min_elements = (
+        MIN_STACKED_ELEMENTS
+        if torch.is_grad_enabled() and (block_states.requires_grad or partial.requires_grad)
+        else MIN_NO_GRAD_STACKED_ELEMENTS
+    )
     return (
         not torch.compiler.is_compiling()
         and block_states.is_cuda
@@ -107,7 +113,7 @@ def supports(block_states: torch.Tensor, partial: torch.Tensor) -> bool:
         and block_states.shape[-1] == partial.shape[-1]
         and block_states.shape[:-2] == partial.shape[:-1]
         and partial.numel() > 0
-        and partial.numel() * (block_states.shape[-2] + 1) >= MIN_STACKED_ELEMENTS
+        and partial.numel() * (block_states.shape[-2] + 1) >= min_elements
     )
 
 
@@ -120,21 +126,39 @@ def _gradient_buffer(shape: torch.Size, dtype: torch.dtype, device: torch.device
     return torch.empty(shape if needed else (1,), dtype=dtype, device=device)
 
 
+@functools.lru_cache(maxsize=64)
+def _inv_hidden(hidden: int) -> float:
+    return float(torch.tensor(1.0, dtype=torch.float32) / hidden)
+
+
+def _states_and_rstd(
+    block_states: torch.Tensor, partial: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor, int, int, int]:
+    nb = block_states.shape[-2]
+    block_states, partial = block_states.contiguous(), partial.contiguous()
+    hidden, rows, tiles = _launch_shape(partial, nb)
+    x = torch.empty(*partial.shape[:-1], nb + 1, hidden, device=partial.device, dtype=torch.float32)
+    square = torch.empty_like(x)
+    _states_kernel[(rows, tiles)](
+        block_states, partial, x, square, nb, hidden, BLOCK=BLOCK, num_warps=NUM_WARPS, enable_fp_fusion=False
+    )
+    rstd = torch.rsqrt(square.mean(-1, keepdim=True) + eps)
+    del square
+    return x, rstd, hidden, rows, tiles
+
+
+def _normalized_states_no_grad(block_states: torch.Tensor, partial: torch.Tensor, eps: float) -> torch.Tensor:
+    x, rstd, hidden, rows, tiles = _states_and_rstd(block_states, partial, eps)
+    _scale_kernel[(rows, tiles)](x, rstd, x, hidden, BLOCK=BLOCK, num_warps=NUM_WARPS, enable_fp_fusion=False)
+    return x
+
+
 class _NormalizedStates(torch.autograd.Function):
     @staticmethod
     def forward(ctx, block_states: torch.Tensor, partial: torch.Tensor, eps: float) -> torch.Tensor:
-        nb = block_states.shape[-2]
-        block_states, partial = block_states.contiguous(), partial.contiguous()
+        x, rstd, hidden, rows, tiles = _states_and_rstd(block_states, partial, eps)
         ctx.block_shape, ctx.block_dtype = block_states.shape, block_states.dtype
         ctx.partial_shape, ctx.partial_dtype, ctx.device = partial.shape, partial.dtype, partial.device
-        hidden, rows, tiles = _launch_shape(partial, nb)
-        x = torch.empty(*partial.shape[:-1], nb + 1, hidden, device=partial.device, dtype=torch.float32)
-        square = torch.empty_like(x)
-        _states_kernel[(rows, tiles)](
-            block_states, partial, x, square, nb, hidden, BLOCK=BLOCK, num_warps=NUM_WARPS, enable_fp_fusion=False
-        )
-        rstd = torch.rsqrt(square.mean(-1, keepdim=True) + eps)
-        del square
         out = torch.empty_like(x)
         _scale_kernel[(rows, tiles)](x, rstd, out, hidden, BLOCK=BLOCK, num_warps=NUM_WARPS, enable_fp_fusion=False)
         if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
@@ -149,17 +173,16 @@ class _NormalizedStates(torch.autograd.Function):
         nb = ctx.block_shape[-2]
         hidden = ctx.partial_shape[-1]
         rows, tiles = x.numel() // hidden, triton.cdiv(hidden, BLOCK)
-        # The reduction is the eager graph's (the product, then its sum over the last dim), as are the small tensors:
-        # the rsqrt's backward (derivatives.yaml's ``-0.5 * grad * result.pow(3)``) and the mean's division by the width.
+        # The reduction is the eager graph's (the product, then its sum over the last dim); rstd_grad -> mean_grad
+        # runs inside _backward_kernel to avoid four tiny elementwise launches.
         rstd_grad = (grad * x).sum(dim=[-1], keepdim=True)
-        mean_grad = (-0.5 * rstd_grad * rstd.pow(3)).div(hidden)
         # An input that asks for no gradient gets a one-element buffer of its dtype: the kernel's pointer types, and so
         # its binary, stay those the warm-up compiled.
         grad_blocks = _gradient_buffer(ctx.block_shape, ctx.block_dtype, ctx.device, need_blocks)
         grad_partial = _gradient_buffer(ctx.partial_shape, ctx.partial_dtype, ctx.device, need_partial)
         _backward_kernel[(rows, tiles)](
-            grad.contiguous(), x, rstd, mean_grad, grad_blocks, grad_partial, nb, int(need_blocks), int(need_partial),
-            hidden, BLOCK=BLOCK, num_warps=NUM_WARPS, enable_fp_fusion=False,
+            grad.contiguous(), x, rstd, rstd_grad, grad_blocks, grad_partial, nb, int(need_blocks), int(need_partial),
+            hidden, _inv_hidden(hidden), BLOCK=BLOCK, num_warps=NUM_WARPS, enable_fp_fusion=False,
         )  # fmt: skip
         return (grad_blocks if need_blocks else None, grad_partial if need_partial else None, None)
 
@@ -167,7 +190,9 @@ class _NormalizedStates(torch.autograd.Function):
 def normalized_states(block_states: torch.Tensor, partial: torch.Tensor, eps: float) -> torch.Tensor:
     """``rms_norm(cat([block_states, partial.unsqueeze(-2)], -2).float())`` without a weight, ``[..., nb + 1, hidden]``
     fp32, bit-identical to the eager form and its gradients (which come back in the inputs' dtypes)."""
-    return _NormalizedStates.apply(block_states, partial, eps)
+    if torch.is_grad_enabled() and (block_states.requires_grad or partial.requires_grad):
+        return _NormalizedStates.apply(block_states, partial, eps)
+    return _normalized_states_no_grad(block_states, partial, eps)
 
 
 def warm_block_residual_kernels(

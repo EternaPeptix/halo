@@ -14,6 +14,8 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
+from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopMessageAttentionResidual
 
 from halo.kernels import block_residual as kernels
 from halo.models.families.inkling2 import (
@@ -21,6 +23,7 @@ from halo.models.families.inkling2 import (
 )
 from halo.models.families.inkling2 import _block_attention_residual_eager as eager
 from halo.models.families.inkling2 import _block_attention_residual_forward as fused
+from halo.models.families.inkling2 import _message_attention_residual_forward as message_fused
 from halo.models.families.inkling2 import _warm_block_residual_kernels
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
@@ -30,6 +33,7 @@ HIDDEN = 4608
 MODEL_QUERIES = (1, 3)
 MODEL_BLOCKS = tuple(range(1, 9))
 DEFAULT_THRESHOLD = kernels.MIN_STACKED_ELEMENTS
+DEFAULT_NO_GRAD_THRESHOLD = kernels.MIN_NO_GRAD_STACKED_ELEMENTS
 DEFAULT_SINGLE_QUERY_STATES = kernels.MIN_SINGLE_QUERY_STATES
 WALL_TOLERANCE = 1.05
 _BITS = {torch.float32: torch.int32, torch.bfloat16: torch.int16}
@@ -172,11 +176,61 @@ def check_grad_requests():
 def check_no_grad_forward():
     module = _module(3)
     block_states, partial = _inputs(8, 1030, grads=(False, False))
-    for autocast in (False, True):
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
-            got, want = fused(module, block_states, partial), eager(module, block_states, partial)
-        for index, (a, b) in enumerate(zip(got, want, strict=True)):
-            _same_bits(a, b, f"no_grad output {index} autocast={autocast}")
+    real_apply = kernels._NormalizedStates.apply
+
+    def forbid_apply(*args):
+        raise AssertionError("no_grad fast path entered _NormalizedStates.apply")
+
+    kernels._NormalizedStates.apply = forbid_apply
+    try:
+        for autocast in (False, True):
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+                got, want = fused(module, block_states, partial), eager(module, block_states, partial)
+            for index, (a, b) in enumerate(zip(got, want, strict=True)):
+                _same_bits(a, b, f"no_grad output {index} autocast={autocast}")
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+                got_ng = fused(module, block_states, partial)
+                want_ng = eager(module, block_states, partial)
+            for index, (a, b) in enumerate(zip(got_ng, want_ng, strict=True)):
+                _same_bits(a, b, f"requires_grad=False output {index} autocast={autocast}")
+    finally:
+        kernels._NormalizedStates.apply = real_apply
+
+
+def check_message_residual_bitwise():
+    cfg = Inkling2LoopTextConfig(
+        hidden_size=2304,
+        intermediate_size=4608,
+        num_attention_heads=18,
+        num_key_value_heads=6,
+        num_hidden_layers=18,
+        loop_layer_index_start=6,
+        loop_layer_index_end=12,
+        _attn_implementation="eager",
+    )
+    module = Inkling2LoopMessageAttentionResidual(cfg).to(DEV)
+    torch.nn.init.normal_(module.query, std=1.0, generator=torch.Generator(device=DEV).manual_seed(7))
+    for blocks in (1, 4, 8):
+        for autocast in (False, True):
+            block_states, partial = _inputs(blocks, 512, hidden=2304)
+            probe = torch.randn(1, 512, 4, 2304, device=DEV)
+
+            def run_msg(use_fused: bool):
+                block_states.grad = partial.grad = module.query.grad = None
+                saved = kernels.MIN_STACKED_ELEMENTS
+                kernels.MIN_STACKED_ELEMENTS = 0 if use_fused else 1 << 60
+                try:
+                    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+                        out = message_fused(module, block_states, partial, 0)
+                    (out * probe.to(out.dtype)).sum().backward()
+                finally:
+                    kernels.MIN_STACKED_ELEMENTS = saved
+                return out.detach(), block_states.grad.clone(), partial.grad.clone(), module.query.grad.clone()
+
+            got = run_msg(True)
+            want = run_msg(False)
+            for label, a, b in zip(("out", "blocks", "partial", "query"), got, want, strict=True):
+                _same_bits(a, b, f"message_residual {blocks}b autocast={autocast} {label}")
 
 
 def check_subnormals():
@@ -359,13 +413,16 @@ def check_no_compile_after_the_warm_up():
 @contextmanager
 def _real_threshold():
     forced_elements = kernels.MIN_STACKED_ELEMENTS
+    forced_no_grad_elements = kernels.MIN_NO_GRAD_STACKED_ELEMENTS
     forced_states = kernels.MIN_SINGLE_QUERY_STATES
     kernels.MIN_STACKED_ELEMENTS = DEFAULT_THRESHOLD
+    kernels.MIN_NO_GRAD_STACKED_ELEMENTS = DEFAULT_NO_GRAD_THRESHOLD
     kernels.MIN_SINGLE_QUERY_STATES = DEFAULT_SINGLE_QUERY_STATES
     try:
         yield
     finally:
         kernels.MIN_STACKED_ELEMENTS = forced_elements
+        kernels.MIN_NO_GRAD_STACKED_ELEMENTS = forced_no_grad_elements
         kernels.MIN_SINGLE_QUERY_STATES = forced_states
 
 
@@ -374,16 +431,17 @@ def _tokens_for(blocks, stacked_elements, hidden=HIDDEN):
 
 
 def check_size_rule_bits():
-    """On both sides of the threshold the function's outputs and gradients are the eager function's, by bits, with and
-    without gradients, and the kernels run exactly from the threshold up."""
+    """On both sides of the grad and no-grad thresholds the function's outputs and gradients are the eager function's,
+    by bits, with and without gradients, and the kernels run exactly from each threshold up."""
     with _real_threshold():
-        assert DEFAULT_THRESHOLD == 8192 * HIDDEN
+        assert DEFAULT_THRESHOLD == 6144 * HIDDEN
+        assert DEFAULT_NO_GRAD_THRESHOLD == 4096 * HIDDEN
         for blocks in (1, 3, 8):
-            for recording in (True, False):
-                at = _tokens_for(blocks, DEFAULT_THRESHOLD) + 1  # the first token count at or above it
+            for recording, threshold in ((True, DEFAULT_THRESHOLD), (False, DEFAULT_NO_GRAD_THRESHOLD)):
+                at = _tokens_for(blocks, threshold) + 1  # the first token count at or above it
                 for tokens in (at - 2, at - 1, at, at + 1, 2 * at):
                     block_states, partial = _inputs(blocks, tokens)
-                    expected = tokens * (blocks + 1) * HIDDEN >= DEFAULT_THRESHOLD
+                    expected = tokens * (blocks + 1) * HIDDEN >= threshold
                     with torch.set_grad_enabled(recording):
                         assert kernels.supports(block_states, partial) == expected, f"{blocks}b {tokens}: dispatch"
                     if recording:
@@ -391,6 +449,11 @@ def check_size_rule_bits():
                         check_bitwise(1, blocks, tokens, batch=2, autocast=True)
                     else:
                         check_no_grad_bitwise(blocks, tokens)
+            at_ng = _tokens_for(blocks, DEFAULT_NO_GRAD_THRESHOLD) + 1
+            for tokens in (at_ng - 1, at_ng):
+                bs_ng, p_ng = _inputs(blocks, tokens, grads=(False, False))
+                expected = tokens * (blocks + 1) * HIDDEN >= DEFAULT_NO_GRAD_THRESHOLD
+                assert kernels.supports(bs_ng, p_ng) == expected, f"nograd_leaves {blocks}b {tokens}: dispatch"
 
 
 def check_no_grad_bitwise(blocks, tokens):
@@ -438,8 +501,11 @@ def check_size_rule_wall_time():
             def forward_backward(forward):
                 return lambda: _run(forward, module, block_states, partial, probe, False)
 
-            for name, make in (("forward", forward_only), ("forward+backward", forward_backward)):
-                tokens = _tokens_for(blocks, DEFAULT_THRESHOLD) + 1
+            for name, make, threshold in (
+                ("forward", forward_only, DEFAULT_NO_GRAD_THRESHOLD),
+                ("forward+backward", forward_backward, DEFAULT_THRESHOLD),
+            ):
+                tokens = _tokens_for(blocks, threshold) + 1
                 block_states, partial = _inputs(blocks, tokens)
                 probe = torch.randn(num_queries, 1, tokens, HIDDEN, device=DEV)
                 with torch.set_grad_enabled(make is forward_backward):
@@ -557,6 +623,7 @@ def check_torch_compile_runs_the_eager_function():
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     kernels.MIN_STACKED_ELEMENTS = 0
+    kernels.MIN_NO_GRAD_STACKED_ELEMENTS = 0
     kernels.MIN_SINGLE_QUERY_STATES = 0
     for name, fn in (
         ("every_model_shape", check_every_model_shape),
@@ -564,6 +631,7 @@ def run(ctx) -> dict:
         ("row_tails_batches_and_widths", check_row_tails_batches_and_widths),
         ("grad_requests", check_grad_requests),
         ("no_grad_forward", check_no_grad_forward),
+        ("message_residual_bitwise", check_message_residual_bitwise),
         ("special_values", check_special_values),
         ("single_query_attend", check_single_query_attend),
         ("matches_upstream_in_value", check_matches_upstream_in_value),
