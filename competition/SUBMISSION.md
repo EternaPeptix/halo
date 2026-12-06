@@ -33,7 +33,9 @@ Eight changes in the Inkling 2 training step land here. Each is bit-identical to
   the same torch calls.
 - **Batched relative FlexAttention and layout kernels:** `halo/models/attention/inkling2_relative_flex.py` batches
   FlexAttention and its `BlockMask` across rows instead of looping row by row. `halo/kernels/attention_layouts.py`
-  fuses packed 64-bit middle-axis transposes (`>= 24 MiB`) and sink scaling with output transpose (`>= 12M` elements).
+  fuses packed 64-bit middle-axis transposes (`>= 24 MiB`), sink scaling with output transpose (`>= 12M` elements),
+  and backward-only `coalesce_backward_middle_axes` on unpadded multi-row (`B > 1`) training bias tensors so
+  `MmBackward0` sees a contiguous `[B, T, H, E]` gradient, with `rel_extent` warmed at load.
 - **Fused logit softcap:** `halo/kernels/logit_softcap.py` fuses `tanh(x / softcap) * softcap` and its backward across
   `fp32`, `bf16` and `fp16` (`>= 32M` elements) via a shared `HeadTransform` in `halo/models/head_transform.py`,
   saving only the input tensor instead of holding intermediate `tanh` and scaled tensors across the vocabulary.
@@ -72,6 +74,8 @@ This section also holds kernel-only medians on one B300 with Triton 3.6.0 and to
 | Block residual, forward plus backward | 8,192 tokens, 8 blocks, 1 query | 5.918 ms | 3.839 ms |
 | Relative FlexAttention, forward plus backward | 16x1024 sliding window | 50.448 ms | 16.843 ms |
 | Relative FlexAttention, forward plus backward | 6x4096 full attention | 82.989 ms | 60.874 ms |
+| Relative-bias backward coalesce, forward plus backward | `Inkling2FullAttention`, 16x1024 | 27.906 ms | 26.484 ms |
+| Relative-bias backward coalesce, forward plus backward | `Inkling2FullAttention`, 6x4096 | 77.688 ms | 75.457 ms |
 | Logit softcap, forward plus backward | 8,192 x 200,058, fp32 | 12.238 ms | 4.850 ms |
 | Logit softcap, forward plus backward | 16,384 x 200,058, fp32 | 24.617 ms | 9.715 ms |
 | Sigmoid output gate, forward plus backward | 8,192 x 4608, bf16 | 1x (1,344 MiB) | 2.90x faster (576 MiB) |
@@ -96,19 +100,19 @@ I compared raw bit patterns in every case and no element differed:
 - the block residual's output and every gradient on 243,086,250,480 elements on a B300, plus 1,539,682,214 elements
   for single-query attend backward and 353,193,984 elements across fused backward `mean_grad`, `no_grad` in-place
   scaling and `Inkling2LoopMessageAttentionResidual`;
-- layout and sink kernels on 662,855,552 elements and batched FlexAttention outputs and gradients on 2,216,006,144
-  elements on a B300;
+- layout and sink kernels on 662,855,552 elements, batched FlexAttention outputs and gradients on 2,216,006,144
+  elements, and `Inkling2FullAttention` with `coalesce_backward_middle_axes` on 1,516,698,624 elements on a B300;
 - logit softcap outputs and gradients across `fp32`, `bf16` and `fp16` on 225,751,040 elements on a B300;
 - sigmoid output gate outputs and gradients across `bf16` and `fp32` on 88,080,384 elements on a B300;
 - per-head L2 clip outputs and gradients across all six `Inkling2` and `Inkling2Loop` classes on 115,451,904 elements
   on a B300;
 - short-convolution kernels and unpatched module parity on 1,047,339,008 elements on a B300.
 
-All nine GPU test suites pass on a B300: `tests/gpu/kernels/test_block_residual_kernels.py` (`15/15`, wall ratios
-`0.356x..0.906x`) and `tests/gpu/models/test_inkling2_block_residual.py` (`2/2`) pass after EXP-08b restored
-`8192 * 4608`, while `test_frozen_bank_fused_dequant.py`, `test_softcapped_swiglu.py`, `test_logit_softcap.py`,
-`test_sigmoid_gate.py`, `test_l2_clip.py`, `test_short_conv_ops.py` and `test_inkling2_relative_flex.py` passed at
-`1db84297`.
+All nine GPU test suites pass on a B300: `tests/gpu/models/test_inkling2_relative_flex.py` (`8/8`) passes on EXP-11
+(`429b0707`), `tests/gpu/kernels/test_block_residual_kernels.py` (`15/15`, wall ratios `0.356x..0.906x`) and
+`tests/gpu/models/test_inkling2_block_residual.py` (`2/2`) pass after EXP-08b restored `8192 * 4608`, while
+`test_frozen_bank_fused_dequant.py`, `test_softcapped_swiglu.py`, `test_logit_softcap.py`, `test_sigmoid_gate.py`,
+`test_l2_clip.py` and `test_short_conv_ops.py` passed at `1db84297`.
 
 ## How to reproduce
 
@@ -140,8 +144,10 @@ Nothing.
   Single-query attend backward runs outside `torch.compile` and bf16 autocast when rows x (blocks + 1) >= 4096, so
   1,024 tokens with 3 or more blocks and all >=2,048 tokens fuse. Both hand to the eager function on CPU, for other
   dtypes and norm classes, and under `torch_compile`.
-- The layout transpose kernel runs on 4D middle-axis views from 24 MiB up, and fused sink scaling runs from 12M
-  elements up. Smaller shapes run PyTorch to avoid launch overhead.
+- The layout transpose kernel runs on 4D middle-axis views from 24 MiB up, fused sink scaling runs from 12M
+  elements up, and `coalesce_backward_middle_axes` runs only on unpadded multi-row (`B > 1`) CUDA training calls from
+  24 MiB up while refusing second derivatives. Single-row (`B == 1`) calls and smaller shapes run PyTorch to avoid
+  launch and dispatch overhead.
 - Logit softcap fuses for CUDA tensors from 32M elements up across `fp32`, `bf16` and `fp16`. Smaller tensors, CPU
   tensors, other dtypes and `torch_compile` regions run PyTorch.
 - Sigmoid output gate fuses for `bf16` and `fp32` CUDA tensors from 16M elements up. Smaller shapes (such as 1,024 rows
