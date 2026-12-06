@@ -49,8 +49,18 @@ Eight changes in the Inkling 2 training step land here. Each is bit-identical to
 
 ## Result
 
-The reference row has not been measured yet, so `result` in the manifest is empty and this section holds
-kernel-only timings. They are medians on one B300 with Triton 3.6.0 and torch 2.11.0 in image 1.3.0.
+The judged 12-point reference run has not run yet, so `result` in the manifest is empty. On an unjudged 1-repeat
+preview on 4xB300 at `1db84297` against `b33183ca`, losses matched to `+0.000%` across all 25 steps and
+`verify-ep` reported zero deltas:
+
+- `1024x1`: `1.647 s` to `0.959 s`, `621.7` to `1,069.4` tok/s/GPU (`1.720x`; `111.7` vs `111.8` GiB
+  allocated, `118.9` vs `118.5` GiB reserved; was `0.928 s` at Checkpoint 1);
+- `8192x1`: `5.117 s` to `3.116 s`, `1,602.0` to `2,630.0` tok/s/GPU (`1.642x`; `146.7` vs `147.1` GiB
+  allocated, `158.7` vs `159.6` GiB reserved);
+- `4096x6`: `13.203 s` to `8.033 s`, `1,861.3` to `3,059.4` tok/s/GPU (`1.644x`; `232.2` vs `232.8` GiB
+  allocated, `252.7` vs `258.3` GiB reserved).
+
+This section also holds kernel-only medians on one B300 with Triton 3.6.0 and torch 2.11.0 in image 1.3.0.
 
 | Kernel | Case | Existing path | This branch |
 |---|---|---|---|
@@ -94,10 +104,11 @@ I compared raw bit patterns in every case and no element differed:
   on a B300;
 - short-convolution kernels and unpatched module parity on 1,047,339,008 elements on a B300.
 
-The GPU tests `tests/gpu/kernels/test_frozen_bank_fused_dequant.py`, `test_softcapped_swiglu.py`,
-`test_block_residual_kernels.py`, `test_logit_softcap.py`, `test_sigmoid_gate.py`, `test_l2_clip.py`,
-`test_short_conv_ops.py`, `tests/gpu/models/test_inkling2_block_residual.py` and `test_inkling2_relative_flex.py`
-pass on a B300.
+Eight of nine GPU tests (`tests/gpu/kernels/test_frozen_bank_fused_dequant.py`, `test_softcapped_swiglu.py`,
+`test_logit_softcap.py`, `test_sigmoid_gate.py`, `test_l2_clip.py`, `test_short_conv_ops.py`,
+`tests/gpu/models/test_inkling2_block_residual.py` and `test_inkling2_relative_flex.py`) pass on a B300 at
+`1db84297`. `tests/gpu/kernels/test_block_residual_kernels.py` fails `size_rule_wall_time` on `3q 7b 769` tokens and
+is queued to restore `8192 * 4608`.
 
 ## How to reproduce
 
@@ -115,8 +126,11 @@ Nothing.
 
 ## Limits
 
-- The effect on a training step is not measured yet. The decode is a fixed cost per layer and step, so short
-  sequences gain most from it and long sequences least.
+- The judged 12-point x >=3-repeat reference kit run has not run yet; only the unjudged 3-point 1-repeat preview above
+  exists. On `1db84297`, `tests/gpu/kernels/test_block_residual_kernels.py` fails `size_rule_wall_time` on
+  `3q 7b 769` tokens at `1.104x > 1.05` on GPU 0 (`1.066x` in parallel), and `1024x1` moved from `0.928 s` to
+  `0.959 s`; restoring `MIN_STACKED_ELEMENTS` from `6144 * 4608` to `8192 * 4608` is queued next on a live B300 GPU.
+- The decode is a fixed cost per layer and step, so short sequences gain most from it and long sequences least.
 - A bank of about 64 rows or fewer decodes slower than before: 8 experts of 2 rows at `K = 4608` take
   4.73 microseconds of GPU time against 1.40. No shipped model has one. A bank whose `K` is not a multiple of 256
   still takes the eager path, as before.
