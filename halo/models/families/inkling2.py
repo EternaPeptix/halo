@@ -14,7 +14,7 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
-from halo.kernels import block_residual, logit_softcap, sigmoid_gate
+from halo.kernels import block_residual, l2_clip, logit_softcap, sigmoid_gate
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -40,6 +40,12 @@ _SOFTCAP_CLASSES = (inkling2_modeling.Inkling2Softcap, inkling2_loop_modeling.In
 _GATE_CLASSES = (
     inkling2_modeling.Inkling2GatedOutputProjection,
     inkling2_loop_modeling.Inkling2LoopGatedOutputProjection,
+)
+_L2_CLIP_CLASSES = (inkling2_modeling.Inkling2L2Clip, inkling2_loop_modeling.Inkling2LoopL2Clip)
+_SCALED_L2_CLIP_CLASSES = (inkling2_modeling.Inkling2ScaledL2Clip, inkling2_loop_modeling.Inkling2LoopScaledL2Clip)
+_LOG_SCALED_L2_CLIP_CLASSES = (
+    inkling2_modeling.Inkling2LogScaledL2Clip,
+    inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip,
 )
 
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
@@ -321,6 +327,20 @@ def _dynamic_short_convolution_forward(upstream):
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
 
 
+def _l2_clip_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    return l2_clip.l2_clip(hidden_states, self.threshold)
+
+
+def _scaled_l2_clip_forward(
+    self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None
+) -> torch.Tensor:
+    return l2_clip.l2_clip(hidden_states, self.threshold, self.scale)
+
+
+def _log_scaled_l2_clip_forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+    return self.log_scale(l2_clip.l2_clip(hidden_states, self.l2_clip.threshold, self.scale), position_ids)
+
+
 def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
     """One modeling module's copies of the Inkling 2 classes, ``prefix`` naming them (``Inkling2``, ``Inkling2Loop``)."""
 
@@ -360,11 +380,21 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "attn_output", "hidden_states"),
         "_gated_output_projection_forward",
     )
+    verify_upstream_parameters(cls("L2Clip").forward, ("self", "hidden_states"), "_l2_clip_forward")
+    verify_upstream_parameters(
+        cls("ScaledL2Clip").forward, ("self", "hidden_states", "position_ids"), "_scaled_l2_clip_forward"
+    )
+    verify_upstream_parameters(
+        cls("LogScaledL2Clip").forward, ("self", "hidden_states", "position_ids"), "_log_scaled_l2_clip_forward"
+    )
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
     patch_layer_forward(cls("Softcap"), _softcap_forward)
     patch_layer_forward(cls("GatedOutputProjection"), _gated_output_projection_forward)
+    patch_layer_forward(cls("L2Clip"), _l2_clip_forward)
+    patch_layer_forward(cls("ScaledL2Clip"), _scaled_l2_clip_forward)
+    patch_layer_forward(cls("LogScaledL2Clip"), _log_scaled_l2_clip_forward)
     patch_layer_forward(
         cls("RelativePositionBias"), _relative_position_bias_forward(upstream["relative_position_bias"])
     )
@@ -417,11 +447,33 @@ def _warm_sigmoid_gate_kernels(model: nn.Module) -> None:
             sigmoid_gate.warm_sigmoid_gate_kernels(device, dtype)
 
 
+def _warm_l2_clip_kernels(model: nn.Module) -> None:
+    scaled = {
+        (m.scale.device, m.scale.shape[-1], m.scale.dtype, m.scale.requires_grad)
+        for m in model.modules()
+        if isinstance(m, (*_SCALED_L2_CLIP_CLASSES, *_LOG_SCALED_L2_CLIP_CLASSES)) and m.scale.is_cuda
+    }
+    for device, dim, scale_dtype, req_grad in sorted(scaled, key=str):
+        for dtype in (torch.bfloat16, torch.float32):
+            l2_clip.warm_l2_clip_kernels(
+                device, dim, dtype=dtype, scale_dtype=scale_dtype, scale_requires_grad=req_grad
+            )
+    head_dim = getattr(getattr(model, "config", None), "head_dim", None)
+    if head_dim is None and getattr(getattr(model, "config", None), "text_config", None) is not None:
+        head_dim = getattr(model.config.text_config, "head_dim", None)
+    if head_dim is not None and any(isinstance(m, _L2_CLIP_CLASSES) for m in model.modules()):
+        device = next((p.device for p in model.parameters() if p.is_cuda), None)
+        if device is not None:
+            for dtype in (torch.bfloat16, torch.float32):
+                l2_clip.warm_l2_clip_kernels(device, head_dim, dtype=dtype)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     register_kernel_warmup(_warm_block_residual_kernels)
     register_kernel_warmup(_warm_logit_softcap_kernels)
     register_kernel_warmup(_warm_sigmoid_gate_kernels)
+    register_kernel_warmup(_warm_l2_clip_kernels)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
