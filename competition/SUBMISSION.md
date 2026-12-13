@@ -30,6 +30,11 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 <!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
 
+## Datasets
+
+- SFT trajectories: [`jeweled/cobalt-sft-trajectories`](https://huggingface.co/datasets/jeweled/cobalt-sft-trajectories)
+- RL environments: [`jeweled/cobalt-rl-envs`](https://huggingface.co/datasets/jeweled/cobalt-rl-envs), [`jeweled/lean-rl-envs`](https://huggingface.co/datasets/jeweled/lean-rl-envs), [`jeweled/cobalt-puzzlebox-rl-envs`](https://huggingface.co/datasets/jeweled/cobalt-puzzlebox-rl-envs), [`jeweled/kernel-rl-envs`](https://huggingface.co/datasets/jeweled/kernel-rl-envs), [`jeweled/quant-rl-envs`](https://huggingface.co/datasets/jeweled/quant-rl-envs), [`jeweled/decompile-rl-envs`](https://huggingface.co/datasets/jeweled/decompile-rl-envs), [`jeweled/web3audit-rl-envs`](https://huggingface.co/datasets/jeweled/web3audit-rl-envs), [`jeweled/cryptography-rl-envs`](https://huggingface.co/datasets/jeweled/cryptography-rl-envs), [`jeweled/hardware-rl-envs`](https://huggingface.co/datasets/jeweled/hardware-rl-envs), [`jeweled/finance-rl-envs`](https://huggingface.co/datasets/jeweled/finance-rl-envs)
+
 ## What it builds on
 
 <!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
