@@ -15,118 +15,94 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Eight changes in the Inkling 2 training step land here. Each is bit-identical to the path it replaces.
+Ten changes in the Inkling 2 training step land here. Each is bit-identical to the path it replaces.
 
 - **Frozen-bank dequantization:** Halo decodes each frozen NVFP4 or MXFP8 expert bank to bf16 before every expert
-  matmul: in the forward pass, when gradient checkpointing recomputes it, and in the backward pass. The fused kernel
-  in `halo/kernels/lowp/dequant_triton.py` launched one Triton program per row and 256 columns. Each program now
-  widens loads to 512 columns where `K` divides 512 and decodes NVFP4 nibble pairs on Blackwell (`sm >= 10`) via
-  `cvt.rn.f16x2.e2m1x2`.
-- **Softcapped SwiGLU:** The expert activation ran as about ten eager fp32 elementwise kernels.
-  `halo/kernels/softcapped_swiglu.py` is one Triton forward kernel and one backward kernel that mirror the eager
-  module and its autograd one operation at a time.
-- **Block residual norm and single-query attend:** The block attention residual's RMS norm ran as separate eager passes
-  over the stacked block states, and its backward ran two `K=1` FP32 GEMMs through cuBLAS.
-  `halo/kernels/block_residual.py` fuses the norm's elementwise passes into three Triton kernels (including backward
-  `mean_grad` fusion and an in-place `no_grad` path, shared with `Inkling2LoopMessageAttentionResidual`) and fuses the
-  single-query backward stack reduction into `_attend_k1_bwd_kernel`, leaving every forward matmul and reduction on
-  the same torch calls.
-- **Batched relative FlexAttention and layout kernels:** `halo/models/attention/inkling2_relative_flex.py` batches
-  FlexAttention and its `BlockMask` across rows instead of looping row by row. `halo/kernels/attention_layouts.py`
-  fuses packed 64-bit middle-axis transposes (`>= 24 MiB`), sink scaling with output transpose (`>= 12M` elements),
-  and backward-only `coalesce_backward_middle_axes` on unpadded multi-row (`B > 1`) training bias tensors so
-  `MmBackward0` sees a contiguous `[B, T, H, E]` gradient, with `rel_extent` warmed at load.
-- **Fused logit softcap:** `halo/kernels/logit_softcap.py` fuses `tanh(x / softcap) * softcap` and its backward across
-  `fp32`, `bf16` and `fp16` (`>= 32M` elements) via a shared `HeadTransform` in `halo/models/head_transform.py`,
-  saving only the input tensor instead of holding intermediate `tanh` and scaled tensors across the vocabulary.
+  matmul, in forward, checkpoint recompute and backward. `halo/kernels/lowp/dequant_triton.py` widens loads to 512
+  columns where `K` divides 512 and decodes NVFP4 nibble pairs on Blackwell (`sm >= 10`) via `cvt.rn.f16x2.e2m1x2`.
+- **Softcapped SwiGLU:** `halo/kernels/softcapped_swiglu.py` replaces ten eager fp32 elementwise kernels with one
+  Triton forward kernel and one backward kernel matching the eager module and autograd op for op.
+- **Block residual norm and single-query attend:** `halo/kernels/block_residual.py` fuses the block residual RMS norm
+  elementwise passes into three Triton kernels with backward `mean_grad` fusion, an in-place `no_grad` path shared with
+  `Inkling2LoopMessageAttentionResidual`, `_attend_k1_bwd_kernel` for single-query stack reductions, and cached
+  `CompiledKernel` handles.
+- **Batched relative FlexAttention and L2-coalesced layouts:** `halo/models/attention/inkling2_relative_flex.py`
+  batches FlexAttention and `BlockMask` across rows. `halo/kernels/attention_layouts.py` fuses packed 64-bit
+  middle-axis transposes from 24 MiB up with `8x8x64` `_t12_2d_kernel` tiles for `d_pack % 64 == 0`, orders
+  `_sink_fwd_kernel` and `_sink_bwd_kernel` CTAs head-inner from `12M` elements up, coalesces `B > 1` training bias
+  backward axes, and caches `CompiledKernel` handles.
+- **Fused softcap cross-entropy and logit softcap:** `halo/kernels/logit_softcap.py`, `halo/models/head_transform.py`
+  and `halo/model_loading/liger/` wire `Inkling2ForCausalLM`, `Inkling2ForConditionalGeneration`,
+  `Inkling2LoopForCausalLM` and `Inkling2LoopForConditionalGeneration` into `LIGER_FAMILY_SPECS` with
+  `fp32_logits=True` and `flce_default=True`. Under `skip_logits=True`, `softcap_cross_entropy` scores bf16 logits
+  through online-softmax Triton kernels without materializing `[B, T, 200058]` fp32 planes or running SFT's unused
+  `entropy_from_logits` pass; non-`skip_logits` forwards fuse softcapping from `32M` elements up.
 - **Attention output sigmoid gate:** `halo/kernels/sigmoid_gate.py` fuses `(x.float() * sigmoid(gate.float())).to(x.dtype)`
-  and its backward across `bf16` and `fp32` (`>= 16M` elements) for `Inkling2GatedOutputProjection` and
-  `Inkling2LoopGatedOutputProjection`, saving only uncast inputs.
-- **Per-head L2 clip:** `halo/kernels/l2_clip.py` fuses casts, scaling and clamping for all six `Inkling2` and
-  `Inkling2Loop` L2 clip modules: `D=16` runs in a single Triton pass while `D=128` keeps PyTorch's norm and
-  scale-dot reductions for bit-identical rounding.
-- **Short-convolution fusion:** `halo/kernels/short_conv_ops.py` fuses 4-tap `DynamicShortConvolution` from 512K
-  elements up using ATen's pairwise reduction order, fuses `ShortConvolution` pre/post cast and residual scaling
-  around `causal_conv1d_fn`'s CUDA kernels using cached `CompiledKernel` handles (`short_conv_residual`, from 32M
-  elements up with gradients enabled and 1M without gradients), and runs `conv_residual_scale` from 16M elements up.
+  and its backward across `bf16` and `fp32` from `12M` elements up, saving uncast inputs and caching `CompiledKernel`
+  handles.
+- **Per-head L2 clip:** `halo/kernels/l2_clip.py` and `halo/models/families/inkling2.py` fuse casts, scaling, clamping
+  and `apply_pos_scale` with per-step `position_ids` log-scale caching across all six `Inkling2` and `Inkling2Loop` L2
+  clip classes while keeping `D=128` reductions in PyTorch.
+- **Short-convolution fusion:** `halo/kernels/short_conv_ops.py` fuses 4-tap `DynamicShortConvolution` from `512K`
+  elements up, `ShortConvolution` pre/post residual scaling around `causal_conv1d_fn` from `32M` elements in grad mode
+  and `1M` in `no_grad`, and `conv_residual_scale` from `16M` elements up with cached `CompiledKernel` handles.
+- **Decoder residual cast-adds:** `halo/kernels/short_conv_ops.py` and `halo/models/families/inkling2.py` fuse
+  `residual_add_fp32` and `residual_add_to_dtype` from `2M` elements up with `0` saved tensors across all six patched
+  decoder layer classes.
+- **Cached `AdamWBF16` launch plans:** `halo/optimizers/adamw_bf16.py` reuses static fused index-table rows on GPU
+  across steps without holding tensor references, updating per-step seeds, hyperparameters and moved gradient pointers
+  and caching `CompiledKernel` handles on `_adam_bf16_sr_kernel`.
 
 ## Result
 
-The judged 12-point reference run has not run yet, so `result` in the manifest is empty. On an unjudged 1-repeat
-preview on 4xB300 at Checkpoint 3 (`c7e74293`) against `b33183ca`, losses matched to `+0.000%` across all 25 steps on
-all 3 points and `verify-ep` reported zero deltas:
+An official 3-repeat partial `compare.py run` of `inkling2-small-sft-lora-ep4` (`--points 1024x1,8192x1 --repeats 3`)
+ran on 4x `NVIDIA B300 SXM6 AC` at `198775c0` against base `b33183caa566f75af85d7d9d71b53f28ac91bd47`. All 7 checks
+passed on every repeat (`finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, `loss_mean`), and
+per-step median losses matched bit for bit across all 25 steps (`+0.000%`). The 2-point geometric mean gain is `1.713x`
+(`+71.3%`), with `result.json` committed under `competition/artifacts/inkling2-small-sft-lora-ep4/` while `result` in
+the manifest stays empty because 10 of 12 points did not run before cutoff:
 
-- `1024x1`: `1.645 s` to `0.958 s`, `622.4` to `1,066.5` tok/s/GPU (`1.713x`; `111.7` vs `111.8` GiB
-  allocated, `118.9` vs `118.5` GiB reserved);
-- `8192x1`: `5.095 s` to `3.072 s`, `1,608.2` to `2,666.1` tok/s/GPU (`1.658x`; `146.7` vs `147.1` GiB
-  allocated, `158.8` vs `159.6` GiB reserved);
-- `4096x6`: `13.157 s` to `7.921 s`, `1,867.8` to `3,102.5` tok/s/GPU (`1.661x`, `-5.236 s/step`; `232.2` vs
-  `232.8` GiB allocated, `252.7` vs `258.3` GiB reserved).
+- `seq 1k, batch 1` (`1024x1`), 3 repeats per side: `1.644 s` to `0.943 s`, `622.3` to `1,086.1` tokens/s/GPU, `1.745x`
+  speedup, noise margin `0.013`, `111.8` to `111.7` GiB allocated, `118.5` to `118.9` GiB reserved;
+- `seq 8k, batch 1` (`8192x1`), 3 repeats per side: `5.102 s` to `3.034 s`, `1,606.3` to `2,701.2` tokens/s/GPU, `1.682x`
+  speedup, noise margin `0.010`, `147.1` to `139.1` GiB allocated (`-8.0 GiB`), `159.6` to `147.1` GiB reserved
+  (`-12.5 GiB`);
+- Earlier Checkpoint 3 (`c7e74293`) unjudged 1-repeat preview at `4096x6`, before fused softcap cross-entropy and
+  `AdamWBF16` launch-plan caching: `13.157 s` to `7.921 s`, `1,867.8` to `3,102.5` tokens/s/GPU, `1.661x`,
+  `-5.236 s/step`, `232.8` to `232.2` GiB allocated, `258.3` to `252.7` GiB reserved (`-5.6 GiB`).
 
-This section also holds kernel-only medians on one B300 with Triton 3.6.0 and torch 2.11.0 in image 1.3.0.
+Kernel-only medians on one B300 with Triton 3.6.0 and torch 2.11.0 in image 1.3.0:
 
 | Kernel | Case | Existing path | This branch |
 |---|---|---|---|
-| Dequantization | 96 experts `[4608, 4608]`, NVFP4 | 4.115 ms | 0.818 ms |
-| Dequantization | 96 experts `[4608, 4608]`, MXFP8 | 4.113 ms | 0.949 ms |
-| Softcapped SwiGLU, forward plus backward | 8,192 rows, width 2304, bf16 | 0.878 ms | 0.242 ms |
-| Softcapped SwiGLU, forward plus backward | 262,144 rows, width 2304, bf16 | 25.4 ms | 3.68 ms |
-| Block residual, forward plus backward | 8,192 tokens, 8 blocks, 3 queries | 14.88 ms | 9.82 ms |
-| Block residual, forward plus backward | 8,192 tokens, 8 blocks, 1 query | 5.918 ms | 3.839 ms |
-| Relative FlexAttention, forward plus backward | 16x1024 sliding window | 50.448 ms | 16.843 ms |
-| Relative FlexAttention, forward plus backward | 6x4096 full attention | 82.989 ms | 60.874 ms |
-| Relative-bias backward coalesce, forward plus backward | `Inkling2FullAttention`, 16x1024 | 27.906 ms | 26.484 ms |
-| Relative-bias backward coalesce, forward plus backward | `Inkling2FullAttention`, 6x4096 | 77.688 ms | 75.457 ms |
-| Logit softcap, forward plus backward | 8,192 x 200,058, fp32 | 12.238 ms | 4.850 ms |
-| Logit softcap, forward plus backward | 16,384 x 200,058, fp32 | 24.617 ms | 9.715 ms |
-| Sigmoid output gate, forward plus backward | 8,192 x 4608, bf16 | 1x (1,344 MiB) | 2.90x faster (576 MiB) |
-| Sigmoid output gate, forward plus backward | 16,384 x 4608, bf16 | 1x (2,688 MiB) | 3.29x faster (1,152 MiB) |
-| Per-head L2 clip, forward plus backward | 8,192 tokens (`L2Clip` / `Scaled` / `LogScaled`) | 1x (1,063.5 MiB) | 2.85x / 1.87x / 1.28x (483.0 MiB) |
-| Dynamic short convolution, forward plus backward | 6x4096, width 1024, bf16 | 3.741 ms | 0.834 ms |
-| Post-conv residual scale, forward plus backward | 6x4096, width 4608, bf16 | 1.010 ms | 0.591 ms |
-| Short-convolution residual, no-grad | 6x4096, width 4608, bf16 | 0.896 ms | 0.477 ms |
-| Short-convolution residual, forward plus backward | 6x4096, width 4608, bf16 | 1.937 ms | 1.192 ms |
+| Dequantization | 96 experts `[4608, 4608]`, NVFP4 / MXFP8 | 4.115 / 4.113 ms | 0.818 / 0.949 ms |
+| Softcapped SwiGLU, fw+bw | 8,192 / 262,144 rows, width 2304, bf16 | 0.878 / 25.4 ms | 0.242 / 3.68 ms |
+| Block residual, fw+bw | 8,192 tokens, 8 blocks, 3 / 1 queries | 14.88 / 5.918 ms | 9.82 / 3.839 ms |
+| Relative FlexAttention, fw+bw | `16x1024` sliding / `6x4096` full | 50.448 / 82.989 ms | 16.843 / 60.874 ms |
+| Head-inner sink + 2D `RelPos` transpose | standalone B300 fw+bw | 1x | 2.17x faster |
+| Fused softcap cross-entropy / logit softcap | bf16 `skip_logits` CE / `16,384 x 200,058` fp32 | 1x / 24.617 ms | 4.58x faster / 9.715 ms |
+| Sigmoid output gate, fw+bw | 8,192 / 16,384 x 4608, bf16 | 1x (1,344 / 2,688 MiB) | 2.90x / 3.29x (576 / 1,152 MiB) |
+| Per-head L2 clip, fw+bw | 8,192 tokens (`L2Clip` / `Scaled` / `LogScaled`) | 1x (1,063.5 MiB) | 2.85x / 1.87x / 1.28x (483.0 MiB) |
+| Short convolutions & residual cast-adds | `6x4096` dynamic / `short_conv_residual` / cast-adds | 3.741 / 1.937 ms / 1x | 0.834 / 1.192 ms / 1.93x |
 
-The dequantization timings come from `competition/bench/dequant_bench.py`. On one H100 the 96-expert NVFP4 bank
-takes 1.976 ms against 4.817 ms. The SwiGLU call's peak memory at 8,192 rows falls from 684 MiB to 108 MiB, the block
-residual call's peak above its inputs from 8.02 GiB to 5.49 GiB, the logit softcap call's peak memory from 36.63 GiB
-to 24.42 GiB at 8,192 rows (73.27 GiB to 48.84 GiB at 16,384 rows), the sigmoid gate call's peak memory from
-1,344 MiB to 576 MiB at 8,192 rows (2,688 MiB to 1,152 MiB at 16,384 rows), the L2 clip call's peak memory from
-1,063.5 MiB to 483.0 MiB at 8,192 tokens, and the dynamic short convolution call's peak memory from 1,777.5 MiB to
-725.5 MiB at `6x4096`.
-
-I compared raw bit patterns in every case and no element differed:
-
-- dequantization on 703,915,264 elements on a B300, and 489,372,160 on an H100 prior to Blackwell `e2m1` conversion;
-- the SwiGLU forward on all 2^32 pairs of bf16 inputs and its backward on 77.3 billion triples of gate, up and
-  upstream gradient, on a B300 and on an H100;
-- the block residual's output and every gradient on 243,086,250,480 elements on a B300, plus 1,539,682,214 elements
-  for single-query attend backward and 353,193,984 elements across fused backward `mean_grad`, `no_grad` in-place
-  scaling and `Inkling2LoopMessageAttentionResidual`;
-- layout and sink kernels on 662,855,552 elements, batched FlexAttention outputs and gradients on 2,216,006,144
-  elements, and `Inkling2FullAttention` with `coalesce_backward_middle_axes` on 1,516,698,624 elements on a B300;
-- logit softcap outputs and gradients across `fp32`, `bf16` and `fp16` on 225,751,040 elements on a B300;
-- sigmoid output gate outputs and gradients across `bf16` and `fp32` on 88,080,384 elements on a B300;
-- per-head L2 clip outputs and gradients across all six `Inkling2` and `Inkling2Loop` classes on 115,451,904 elements
-  on a B300;
-- short-convolution kernels, unpatched module parity on 1,047,339,008 elements, and `Inkling2ShortConvolution`
-  `short_conv_residual` across contiguous and non-contiguous cases on 714,477,392 elements on a B300.
-
-All nine GPU test suites (`61/61` subchecks) pass sequentially on an idle B300 at `c7e74293`:
-`tests/gpu/kernels/test_block_residual_kernels.py` (`15/15`), `test_frozen_bank_fused_dequant.py` (`7/7`),
-`test_softcapped_swiglu.py` (`9/9`), `tests/gpu/models/test_inkling2_block_residual.py` (`2/2`),
-`test_inkling2_relative_flex.py` (`8/8`), `test_logit_softcap.py` (`6/6`), `test_sigmoid_gate.py` (`4/4`),
-`test_l2_clip.py` (`6/6`) and `test_short_conv_ops.py` (`4/4`).
+Raw bit comparisons showed `0` differing bits across all ten changes. All 12 GPU test suites and `make verify-ep` GPU
+tier (`0` deltas) pass on B300: `test_block_residual_kernels.py` (`15/15`), `test_frozen_bank_fused_dequant.py`
+(`7/7`), `test_softcapped_swiglu.py` (`9/9`), `test_inkling2_block_residual.py` (`2/2`),
+`test_inkling2_relative_flex.py` (`8/8`), `test_logit_softcap.py` (`7/7`), `test_sigmoid_gate.py` (`4/4`),
+`test_l2_clip.py` (`6/6`), `test_short_conv_ops.py` (`4/4`), `test_liger_family_kernels.py`, `test_adamw_bf16.py` and
+`test_adamw_bf16_fused.py`.
 
 ## How to reproduce
 
 ```bash
-# Not set yet. It will be the kit's `compare.py measure` command at one point of the row
-# inkling2-small-sft-lora-ep4, once the row has been measured.
+python scripts/benchmarks/reference/compare.py measure inkling2-small-sft-lora-ep4 --point 1024x1
 ```
 
-The row needs 4 GPUs. No GPU type or run time is recorded yet. The dequantization timings above come from
-`python competition/bench/dequant_bench.py prod` on one GPU in the Halo image.
+On 4x `B300`, `run.command` takes about 4 minutes from cold scratch, or `133.4 s` on base `b33183ca` and `125.3 s` on
+this branch with cached shards. Base and head produce `624.72` and `1,105.62` tokens/s/GPU (`1.770x`), matching
+`batch_digests_sha256` `c669128520bf4a1763967260b5e41105dfe89dc91c501bb16f523d5eb3f948c7`, `step1_loss`
+`1.1157370805740356` and step-25 `last_loss` `0.8723876476287842`. Dequantization kernel timings run via
+`python competition/bench/dequant_bench.py prod`.
 
 ## What it builds on
 
@@ -134,37 +110,21 @@ Nothing.
 
 ## Limits
 
-- The judged 12-point x >=3-repeat reference kit run has not run yet; only the unjudged 3-point 1-repeat preview above
-  ran at Checkpoint 3 (`c7e74293`) on 4xB300.
-- The decode is a fixed cost per layer and step, so short sequences gain most from it and long sequences least.
-- A bank of about 64 rows or fewer decodes slower than before: 8 experts of 2 rows at `K = 4608` take
-  4.73 microseconds of GPU time against 1.40. No shipped model has one. A bank whose `K` is not a multiple of 256
-  still takes the eager path, as before.
-- The fused SwiGLU matches torch's CUDA `tanh` and `exp` bit for bit in image 1.3.0, which its GPU test asserts.
-  Another torch or Triton version must pass that test again. At expert-parallel size 1 the kernel is not warmed at
-  load and compiles on the first step.
-- The block residual norm kernels run when the stacked tensor has at least 8192 x 4608 elements with gradients
-  enabled (tokens x (blocks + 1) >= 8192 at Inkling-2-Small's width) or 4096 x 4608 elements without gradients.
-  Single-query attend backward runs outside `torch.compile` and bf16 autocast when rows x (blocks + 1) >= 4096, so
-  1,024 tokens with 3 or more blocks and all >=2,048 tokens fuse. Both hand to the eager function on CPU, for other
-  dtypes and norm classes, and under `torch_compile`.
-- The layout transpose kernel runs on 4D middle-axis views from 24 MiB up, fused sink scaling runs from 12M
-  elements up, and `coalesce_backward_middle_axes` runs only on unpadded multi-row (`B > 1`) CUDA training calls from
-  24 MiB up while refusing second derivatives. Single-row (`B == 1`) calls and smaller shapes run PyTorch to avoid
-  launch and dispatch overhead.
-- Logit softcap fuses for CUDA tensors from 32M elements up across `fp32`, `bf16` and `fp16`. Smaller tensors, CPU
-  tensors, other dtypes and `torch_compile` regions run PyTorch.
-- Sigmoid output gate fuses for `bf16` and `fp32` CUDA tensors from 16M elements up. Smaller shapes (such as 1,024 rows
-  at width 4608), CPU tensors, other dtypes and `torch_compile` regions run PyTorch.
-- Per-head L2 clip fuses elementwise casts, scaling and clamping in Triton while keeping `D=128` norm and scale-dot
-  reductions in PyTorch so reduction rounding does not change. CPU tensors, other dtypes and `torch_compile` regions run PyTorch.
-- Short-convolution fusion runs on CUDA from 512K elements up for 4-tap `DynamicShortConvolution`, from 32M
-  elements up in grad mode and 1M in `no_grad` mode for contiguous `ShortConvolution` inputs with `D % 8 == 0`
-  (`once_differentiable` backward), and from 16M elements up for `conv_residual_scale`. Transposed non-contiguous
-  inputs, smaller shapes, CPU tensors, other dtypes and `torch_compile` regions run PyTorch.
-- After the last changes the full bit comparisons ran on a B300 only. On an H100 independent reviews ran the
-  earlier dequantization and block-residual norm comparisons before those changes. Nothing is tested on RTX 6000 PRO
-  or on a Triton version other than 3.6.0.
+- Only 2 of the 12 reference sweep points (`1024x1` and `8192x1`, 3 repeats per side) ran through `compare.py` before
+  cutoff, and `4096x6` ran only in the earlier 1-repeat preview at `c7e74293`, so `compare.py report` prints no result
+  block and `result` stays empty.
+- Frozen-bank decode is fixed per layer and step; banks of 64 rows or fewer decode slower (`4.73` vs `1.40`
+  microseconds at 8 experts of 2 rows, `K = 4608`), and `K` not divisible by 256 stays eager.
+- Fused SwiGLU matches CUDA `tanh` and `exp` in image 1.3.0 (`torch 2.11.0`, `Triton 3.6.0`) and compiles on step 1 at
+  `EP=1`.
+- Size thresholds gate smaller shapes, CPU tensors, unsupported dtypes and `torch_compile` regions to PyTorch: block
+  residual norm at `8192 x 4608` grad and `4096 x 4608` `no_grad`, single-query attend backward at `4096` stacked rows,
+  layout transpose and `B > 1` bias coalescing at `24` MiB, sink scaling at `12M` elements, `softcap_cross_entropy`
+  under `skip_logits=True` (`logits_to_keep=0`, `use_token_scaling=False`), standalone logit softcap at `32M`, sigmoid
+  gate at `12M` so `1024x1` stays eager, `DynamicShortConvolution` at `512K`, `short_conv_residual` at `32M` grad and
+  `1M` `no_grad` with `D % 8 == 0`, `conv_residual_scale` at `16M`, and decoder residual cast-adds at `2M`.
+- Full bit comparisons after the final changes ran on `B300` only; `H100` covered pre-change dequantization and
+  block-residual norm, while `RTX 6000 PRO` and other Triton versions were not tested.
 
 ## Acknowledgment
 
