@@ -62,6 +62,24 @@ def test_cpu_fallback_matches_eager_without_triton(monkeypatch):
     got_dyn.float().sum().backward()
     assert x.grad is not None and sw.grad is not None and dw.grad is not None
 
+    monkeypatch.setattr(short_conv_ops, "_ResidualAddFp32", SimpleNamespace(apply=fail))
+    monkeypatch.setattr(short_conv_ops, "_ResidualAddToDtype", SimpleNamespace(apply=fail))
+    a = torch.randn(2, 5, 16, dtype=torch.bfloat16, requires_grad=True)
+    b = torch.randn(2, 5, 16, dtype=torch.bfloat16, requires_grad=True)
+    add_fp32 = short_conv_ops.residual_add_fp32(a, b)
+    assert add_fp32.dtype == torch.float32
+    assert torch.equal(add_fp32.detach().view(torch.int32), (a.float() + b.float()).detach().view(torch.int32))
+    add_fp32.sum().backward()
+    assert a.grad is not None and b.grad is not None
+
+    r32 = torch.randn(2, 5, 16, dtype=torch.float32, requires_grad=True)
+    xb = torch.randn(2, 5, 16, dtype=torch.bfloat16, requires_grad=True)
+    out_bf16 = short_conv_ops.residual_add_to_dtype(r32, xb, torch.bfloat16)
+    assert out_bf16.dtype == torch.bfloat16
+    assert torch.equal(out_bf16.detach().view(torch.int16), (r32 + xb).to(torch.bfloat16).detach().view(torch.int16))
+    out_bf16.float().sum().backward()
+    assert r32.grad is not None and xb.grad is not None
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

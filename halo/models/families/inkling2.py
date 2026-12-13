@@ -59,6 +59,29 @@ _CONV_CLASSES = (
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+_LOG_SCALE_ATTR = "_inkling2_log_scale"
+_DECODER_LAYER_PARAMETERS = (
+    "self",
+    "hidden_states",
+    "block_states",
+    "attention_mask",
+    "relative_distance",
+    "conv_mask",
+    "cache",
+    "kwargs",
+)
+_LOOP_DECODER_LAYER_PARAMETERS = (
+    "self",
+    "hidden_states",
+    "block_states",
+    "messages",
+    "attention_mask",
+    "relative_distance",
+    "conv_mask",
+    "cache",
+    "cache_offset",
+    "kwargs",
+)
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -184,7 +207,201 @@ def _relative_position_bias_forward(upstream):
     return forward
 
 
-def _decoder_layer_forward(upstream):
+def _sliding_decoder_layer_body(
+    self,
+    hidden_states: torch.Tensor,
+    block_states: torch.Tensor,
+    attention_mask: torch.Tensor | None = None,
+    relative_distance: torch.Tensor | None = None,
+    conv_mask: torch.Tensor | None = None,
+    cache=None,
+    **kwargs,
+) -> torch.Tensor:
+    dtype = hidden_states.dtype
+    block_residual_state = hidden_states
+    if self.attention_input is not None:
+        hidden_states = self.attention_input(block_states, hidden_states)[0]
+
+    hidden_states, _ = self.self_attn(
+        hidden_states=self.input_layernorm(hidden_states).to(dtype),
+        attention_mask=attention_mask,
+        relative_distance=relative_distance,
+        conv_mask=conv_mask,
+        cache=cache,
+        **kwargs,
+    )
+    hidden_states = self.post_attention_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **kwargs)
+
+    if self.is_block_boundary:
+        residual = hidden_states = hidden_states.float()
+        block_states = torch.cat([block_states, block_residual_state.unsqueeze(-2)], dim=-2)
+    else:
+        residual = hidden_states = short_conv_ops.residual_add_fp32(block_residual_state, hidden_states)
+
+    hidden_states = self.mlp_input(block_states, hidden_states)[0]
+    hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
+    hidden_states = self.post_mlp_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **kwargs)
+    return short_conv_ops.residual_add_to_dtype(residual, hidden_states, dtype)
+
+
+def _full_decoder_layer_body(
+    self,
+    hidden_states: torch.Tensor,
+    block_states: torch.Tensor,
+    attention_mask: torch.Tensor | None = None,
+    relative_distance: torch.Tensor | None = None,
+    conv_mask: torch.Tensor | None = None,
+    cache=None,
+    **kwargs,
+) -> torch.Tensor:
+    dtype = hidden_states.dtype
+    block_residual_state = hidden_states
+    if self.attention_input is None:
+        query_hidden_states = key_hidden_states = value_hidden_states = hidden_states
+    else:
+        query_hidden_states, key_hidden_states, value_hidden_states = self.attention_input(block_states, hidden_states)
+
+    hidden_states, _ = self.self_attn(
+        hidden_states=self.q_input_layernorm(query_hidden_states).to(dtype),
+        key_hidden_states=self.k_input_layernorm(key_hidden_states).to(dtype),
+        value_hidden_states=self.v_input_layernorm(value_hidden_states).to(dtype),
+        attention_mask=attention_mask,
+        relative_distance=relative_distance,
+        conv_mask=conv_mask,
+        cache=cache,
+        **kwargs,
+    )
+    hidden_states = self.post_attention_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **kwargs)
+
+    if self.is_block_boundary:
+        residual = hidden_states = hidden_states.float()
+        block_states = torch.cat([block_states, block_residual_state.unsqueeze(-2)], dim=-2)
+    else:
+        residual = hidden_states = short_conv_ops.residual_add_fp32(block_residual_state, hidden_states)
+
+    hidden_states = self.mlp_input(block_states, hidden_states)[0]
+    hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
+    hidden_states = self.post_mlp_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **kwargs)
+    return short_conv_ops.residual_add_to_dtype(residual, hidden_states, dtype)
+
+
+def _sliding_loop_decoder_layer_body(
+    self,
+    hidden_states: torch.Tensor,
+    block_states: torch.Tensor,
+    messages: torch.Tensor | None = None,
+    attention_mask: torch.Tensor | None = None,
+    relative_distance: torch.Tensor | None = None,
+    conv_mask: torch.Tensor | None = None,
+    cache=None,
+    cache_offset: int = 0,
+    **kwargs,
+) -> torch.Tensor:
+    dtype = hidden_states.dtype
+    block_residual_state = hidden_states
+    hidden_states = self.attention_input(block_states, hidden_states)[0]
+
+    if messages is None:
+        query_hidden_states = key_hidden_states = value_hidden_states = self.input_layernorm(hidden_states)
+    else:
+        query_message, key_message, value_message, mlp_message = messages.unbind(-2)
+        query_hidden_states = self.input_layernorm(self.q_message_gate(hidden_states, query_message))
+        key_hidden_states = self.input_layernorm(self.k_message_gate(hidden_states, key_message))
+        value_hidden_states = self.input_layernorm(self.v_message_gate(hidden_states, value_message))
+
+    hidden_states, _ = self.self_attn(
+        hidden_states=query_hidden_states.to(dtype),
+        key_hidden_states=key_hidden_states.to(dtype),
+        value_hidden_states=value_hidden_states.to(dtype),
+        attention_mask=attention_mask,
+        relative_distance=relative_distance,
+        conv_mask=conv_mask,
+        cache=cache,
+        cache_offset=cache_offset,
+        **kwargs,
+    )
+    hidden_states = self.post_attention_convolution(
+        hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    )
+
+    if self.is_block_boundary:
+        residual = hidden_states = hidden_states.float()
+        block_states = torch.cat([block_states, block_residual_state.unsqueeze(-2)], dim=-2)
+    else:
+        residual = hidden_states = short_conv_ops.residual_add_fp32(block_residual_state, hidden_states)
+
+    hidden_states = self.mlp_input(block_states, hidden_states)[0]
+    if messages is not None:
+        hidden_states = self.mlp_message_gate(hidden_states, mlp_message)
+    hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
+    hidden_states = self.post_mlp_convolution(
+        hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    )
+    return short_conv_ops.residual_add_to_dtype(residual, hidden_states, dtype)
+
+
+def _full_loop_decoder_layer_body(
+    self,
+    hidden_states: torch.Tensor,
+    block_states: torch.Tensor,
+    messages: torch.Tensor | None = None,
+    attention_mask: torch.Tensor | None = None,
+    relative_distance: torch.Tensor | None = None,
+    conv_mask: torch.Tensor | None = None,
+    cache=None,
+    cache_offset: int = 0,
+    **kwargs,
+) -> torch.Tensor:
+    dtype = hidden_states.dtype
+    block_residual_state = hidden_states
+    query_hidden_states, key_hidden_states, value_hidden_states = self.attention_input(block_states, hidden_states)
+
+    if messages is not None:
+        query_message, key_message, value_message, mlp_message = messages.unbind(-2)
+        query_hidden_states = self.q_message_gate(query_hidden_states, query_message)
+        key_hidden_states = self.k_message_gate(key_hidden_states, key_message)
+        value_hidden_states = self.v_message_gate(value_hidden_states, value_message)
+
+    hidden_states, _ = self.self_attn(
+        hidden_states=self.q_input_layernorm(query_hidden_states).to(dtype),
+        key_hidden_states=self.k_input_layernorm(key_hidden_states).to(dtype),
+        value_hidden_states=self.v_input_layernorm(value_hidden_states).to(dtype),
+        attention_mask=attention_mask,
+        relative_distance=relative_distance,
+        conv_mask=conv_mask,
+        cache=cache,
+        cache_offset=cache_offset,
+        **kwargs,
+    )
+    hidden_states = self.post_attention_convolution(
+        hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    )
+
+    if self.is_block_boundary:
+        residual = hidden_states = hidden_states.float()
+        block_states = torch.cat([block_states, block_residual_state.unsqueeze(-2)], dim=-2)
+    else:
+        residual = hidden_states = short_conv_ops.residual_add_fp32(block_residual_state, hidden_states)
+
+    hidden_states = self.mlp_input(block_states, hidden_states)[0]
+    if messages is not None:
+        hidden_states = self.mlp_message_gate(hidden_states, mlp_message)
+    hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
+    hidden_states = self.post_mlp_convolution(
+        hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    )
+    return short_conv_ops.residual_add_to_dtype(residual, hidden_states, dtype)
+
+
+_DECODER_LAYER_BODIES = {
+    "SlidingDecoderLayer": (_sliding_decoder_layer_body, _DECODER_LAYER_PARAMETERS),
+    "FullDecoderLayer": (_full_decoder_layer_body, _DECODER_LAYER_PARAMETERS),
+    "SlidingLoopDecoderLayer": (_sliding_loop_decoder_layer_body, _LOOP_DECODER_LAYER_PARAMETERS),
+    "FullLoopDecoderLayer": (_full_loop_decoder_layer_body, _LOOP_DECODER_LAYER_PARAMETERS),
+}
+
+
+def _decoder_layer_forward(upstream, body):
     """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, and on each
     short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache). Set per layer call, so
     a gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer."""
@@ -206,7 +423,7 @@ def _decoder_layer_forward(upstream):
         for convolution in convolutions:
             convolution.document_positions = positions
         try:
-            return upstream(self, *args, **kwargs)
+            return body(self, *args, **kwargs)
         finally:
             for convolution in convolutions:
                 convolution.document_positions = None
@@ -398,8 +615,26 @@ def _scaled_l2_clip_forward(
     return l2_clip.l2_clip(hidden_states, self.threshold, self.scale)
 
 
+def _position_log_scale(log_scale: nn.Module, position_ids: torch.Tensor) -> torch.Tensor:
+    alpha = log_scale.log_scaling_alpha
+    n_floor = log_scale.log_scaling_n_floor
+    can_cache = not position_ids.requires_grad and position_ids.dtype in (torch.int32, torch.int64)
+    cache = getattr(position_ids, _LOG_SCALE_ATTR, None) if can_cache else None
+    key = (alpha, n_floor)
+    if cache is not None and key in cache:
+        return cache[key]
+    scale = 1.0 + alpha * torch.log(((position_ids + 1).float() / n_floor).clamp(min=1.0))
+    if can_cache:
+        if cache is None:
+            cache = {}
+            setattr(position_ids, _LOG_SCALE_ATTR, cache)
+        cache[key] = scale
+    return scale
+
+
 def _log_scaled_l2_clip_forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
-    return self.log_scale(l2_clip.l2_clip(hidden_states, self.l2_clip.threshold, self.scale), position_ids)
+    clipped = l2_clip.l2_clip(hidden_states, self.l2_clip.threshold, self.scale)
+    return l2_clip.apply_pos_scale(clipped, _position_log_scale(self.log_scale, position_ids))
 
 
 def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
@@ -465,7 +700,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     )
     for name in decoder_layers:
         layer = cls(name)
-        patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+        body, expected_params = _DECODER_LAYER_BODIES[name]
+        verify_upstream_parameters(layer.forward, expected_params, body.__name__)
+        patch_layer_forward(layer, _decoder_layer_forward(layer.forward, body))
 
 
 def _warm_block_residual_kernels(model: nn.Module) -> None:
@@ -514,10 +751,16 @@ def _warm_l2_clip_kernels(model: nn.Module) -> None:
         for m in model.modules()
         if isinstance(m, (*_SCALED_L2_CLIP_CLASSES, *_LOG_SCALED_L2_CLIP_CLASSES)) and m.scale.is_cuda
     }
+    has_log_scale = any(isinstance(m, _LOG_SCALED_L2_CLIP_CLASSES) for m in model.modules())
     for device, dim, scale_dtype, req_grad in sorted(scaled, key=str):
         for dtype in (torch.bfloat16, torch.float32):
             l2_clip.warm_l2_clip_kernels(
-                device, dim, dtype=dtype, scale_dtype=scale_dtype, scale_requires_grad=req_grad
+                device,
+                dim,
+                dtype=dtype,
+                scale_dtype=scale_dtype,
+                scale_requires_grad=req_grad,
+                warm_pos_scale=has_log_scale,
             )
     head_dim = getattr(getattr(model, "config", None), "head_dim", None)
     if head_dim is None and getattr(getattr(model, "config", None), "text_config", None) is not None:

@@ -88,5 +88,34 @@ def test_inkling2_l2_clip_patches_route_all_six_classes(monkeypatch):
     assert all(s[0] == (1, 5, 4, 16) and s[1] == 2.0 for s in seen)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_pos_scale_cpu_fallback_and_cached_log_scale(dtype, monkeypatch):
+    def fail(*_args, **_kwargs):
+        raise AssertionError("CPU call reached _PosScale CUDA kernel")
+
+    monkeypatch.setattr(l2_clip._PosScale, "apply", fail)
+    apply_inkling2_patches()
+    cfg = Inkling2TextConfig(
+        hidden_size=64, num_attention_heads=4, num_key_value_heads=4, head_dim=16, max_position_embeddings=32
+    )
+    mod = Inkling2LogScaledL2Clip(cfg, 4, 16, 2.0).to(dtype)
+    x0 = (torch.randn(2, 7, 4, 16) * 3.0).to(dtype)
+    g0 = torch.randn_like(x0)
+    pos = torch.arange(7)[None, :]
+
+    xg = x0.clone().requires_grad_(True)
+    yg = mod(xg, pos)
+    yg.backward(g0)
+    assert hasattr(pos, "_inkling2_log_scale")
+
+    xr = x0.clone().requires_grad_(True)
+    mod.zero_grad(set_to_none=True)
+    yr = mod.log_scale(l2_clip.l2_clip(xr, mod.l2_clip.threshold, mod.scale), pos)
+    yr.backward(g0)
+    vtype = _BITS[dtype]
+    assert torch.equal(yg.detach().view(vtype), yr.detach().view(vtype))
+    assert torch.equal(xg.grad.view(vtype), xr.grad.view(vtype))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

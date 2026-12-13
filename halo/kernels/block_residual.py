@@ -6,16 +6,62 @@ bit-identical to it."""
 from __future__ import annotations
 
 import functools
+from typing import Any
 
 import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
+from triton.runtime.jit import JITFunction
 
 # One program's columns, a power of two as ``tl.arange`` takes.
 BLOCK = 1024
 NUM_WARPS = 4
 _FLOATS = (torch.float32, torch.bfloat16)
+_I32_MAX = 2147483647
+_ck_cache: dict[tuple[Any, ...], Any] = {}
+
+
+def _int_spec(v: int) -> tuple[bool, bool]:
+    return (v > _I32_MAX or v < -2147483648, (v & 15) == 0)
+
+
+def _spec_int(v: int) -> tuple[bool, bool, bool]:
+    return (v > _I32_MAX or v < -2147483648, v == 1, (v & 15) == 0)
+
+
+def _ptr_spec(t: torch.Tensor) -> tuple[torch.dtype, bool]:
+    return (t.dtype, (t.data_ptr() & 15) == 0)
+
+
+def _launch_cached(
+    kernel: Any,
+    tag: str,
+    key_extra: tuple[Any, ...],
+    grid: tuple[int, int, int],
+    tensors: tuple[torch.Tensor, ...],
+    all_args: tuple[Any, ...],
+    **options: Any,
+) -> None:
+    use_ck = isinstance(kernel, JITFunction) and all(type(t) is torch.Tensor and t.is_cuda for t in tensors)
+    if use_ck:
+        dev = tensors[0].device
+        dev_idx = torch.cuda.current_device() if dev.index is None else dev.index
+        dev_caches = kernel.device_caches.get(dev_idx)
+        if not dev_caches or not dev_caches[0]:
+            for key in [k for k in _ck_cache if k[0] == tag]:
+                del _ck_cache[key]
+        ck_key = (tag, dev_idx, *(_ptr_spec(t) for t in tensors), *key_extra)
+        ck = _ck_cache.get(ck_key)
+        if ck is not None:
+            ck[grid](*all_args)
+            return
+    grid_arg = (grid[0],) if grid[1] == 1 and grid[2] == 1 else (grid[0], grid[1])
+    ck = kernel[grid_arg](*all_args, **options)
+    if use_ck and ck is not None and callable(getattr(ck, "__getitem__", None)):
+        _ck_cache[ck_key] = ck
+
+
 # Below these stacked element counts (at width 4608), the eager function runs: with gradients enabled, fused norm +
 # backward reliably beats eager across every query/block shape from ``8192 * 4608`` up; without gradients (or when
 # neither input requires grad), the direct in-place ``no_grad`` path skips ``Function.apply`` and ``empty_like`` and
@@ -139,8 +185,15 @@ def _states_and_rstd(
     hidden, rows, tiles = _launch_shape(partial, nb)
     x = torch.empty(*partial.shape[:-1], nb + 1, hidden, device=partial.device, dtype=torch.float32)
     square = torch.empty_like(x)
-    _states_kernel[(rows, tiles)](
-        block_states, partial, x, square, nb, hidden, BLOCK=BLOCK, num_warps=NUM_WARPS, enable_fp_fusion=False
+    _launch_cached(
+        _states_kernel,
+        "br_states",
+        (_int_spec(nb), _spec_int(hidden)),
+        (rows, tiles, 1),
+        (block_states, partial, x, square),
+        (block_states, partial, x, square, nb, hidden, BLOCK),
+        num_warps=NUM_WARPS,
+        enable_fp_fusion=False,
     )
     rstd = torch.rsqrt(square.mean(-1, keepdim=True) + eps)
     del square
@@ -149,7 +202,16 @@ def _states_and_rstd(
 
 def _normalized_states_no_grad(block_states: torch.Tensor, partial: torch.Tensor, eps: float) -> torch.Tensor:
     x, rstd, hidden, rows, tiles = _states_and_rstd(block_states, partial, eps)
-    _scale_kernel[(rows, tiles)](x, rstd, x, hidden, BLOCK=BLOCK, num_warps=NUM_WARPS, enable_fp_fusion=False)
+    _launch_cached(
+        _scale_kernel,
+        "br_scale",
+        (_spec_int(hidden),),
+        (rows, tiles, 1),
+        (x, rstd, x),
+        (x, rstd, x, hidden, BLOCK),
+        num_warps=NUM_WARPS,
+        enable_fp_fusion=False,
+    )
     return x
 
 
@@ -160,7 +222,16 @@ class _NormalizedStates(torch.autograd.Function):
         ctx.block_shape, ctx.block_dtype = block_states.shape, block_states.dtype
         ctx.partial_shape, ctx.partial_dtype, ctx.device = partial.shape, partial.dtype, partial.device
         out = torch.empty_like(x)
-        _scale_kernel[(rows, tiles)](x, rstd, out, hidden, BLOCK=BLOCK, num_warps=NUM_WARPS, enable_fp_fusion=False)
+        _launch_cached(
+            _scale_kernel,
+            "br_scale",
+            (_spec_int(hidden),),
+            (rows, tiles, 1),
+            (x, rstd, out),
+            (x, rstd, out, hidden, BLOCK),
+            num_warps=NUM_WARPS,
+            enable_fp_fusion=False,
+        )
         if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
             ctx.save_for_backward(x, rstd)
         return out
@@ -180,10 +251,31 @@ class _NormalizedStates(torch.autograd.Function):
         # its binary, stay those the warm-up compiled.
         grad_blocks = _gradient_buffer(ctx.block_shape, ctx.block_dtype, ctx.device, need_blocks)
         grad_partial = _gradient_buffer(ctx.partial_shape, ctx.partial_dtype, ctx.device, need_partial)
-        _backward_kernel[(rows, tiles)](
-            grad.contiguous(), x, rstd, rstd_grad, grad_blocks, grad_partial, nb, int(need_blocks), int(need_partial),
-            hidden, _inv_hidden(hidden), BLOCK=BLOCK, num_warps=NUM_WARPS, enable_fp_fusion=False,
-        )  # fmt: skip
+        grad_c = grad.contiguous()
+        nb_i, np_i = int(need_blocks), int(need_partial)
+        _launch_cached(
+            _backward_kernel,
+            "br_bwd",
+            (_int_spec(nb), _int_spec(nb_i), _int_spec(np_i), _spec_int(hidden)),
+            (rows, tiles, 1),
+            (grad_c, x, rstd, rstd_grad, grad_blocks, grad_partial),
+            (
+                grad_c,
+                x,
+                rstd,
+                rstd_grad,
+                grad_blocks,
+                grad_partial,
+                nb,
+                nb_i,
+                np_i,
+                hidden,
+                _inv_hidden(hidden),
+                BLOCK,
+            ),
+            num_warps=NUM_WARPS,
+            enable_fp_fusion=False,
+        )
         return (grad_blocks if need_blocks else None, grad_partial if need_partial else None, None)
 
 
@@ -300,16 +392,14 @@ class _AttendSingleQuery(torch.autograd.Function):
         grad_stacked = None
         if ctx.needs_input_grad[0]:
             grad_stacked = torch.empty(stacked.shape, device=stacked.device, dtype=stacked.dtype)
-            _attend_k1_bwd_kernel[(rows * triton.cdiv(hidden, BLOCK),)](
-                w_m.contiguous(),
-                go_flat,
-                grad_raw.contiguous(),
-                queries.squeeze(0),
-                grad_stacked,
-                rows,
-                states,
-                hidden,
-                BLOCK=BLOCK,
+            w_c, gr_c, q_sq = w_m.contiguous(), grad_raw.contiguous(), queries.squeeze(0)
+            _launch_cached(
+                _attend_k1_bwd_kernel,
+                "br_attend_k1_bwd",
+                (_int_spec(rows), _int_spec(states), _spec_int(hidden)),
+                (rows * triton.cdiv(hidden, BLOCK), 1, 1),
+                (w_c, go_flat, gr_c, q_sq, grad_stacked),
+                (w_c, go_flat, gr_c, q_sq, grad_stacked, rows, states, hidden, BLOCK),
                 num_warps=NUM_WARPS,
                 enable_fp_fusion=False,
             )

@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from transformers.loss.loss_utils import ForCausalLMLoss
 from transformers.models.inkling2.modeling_inkling2 import Inkling2Softcap
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopSoftcap
 
@@ -13,12 +14,20 @@ from halo.kernels import logit_softcap
 from halo.kernels.logit_softcap import (
     MIN_SOFTCAP_ELEMENTS,
     _LogitSoftcap,
+    _LogitSoftcapFp32,
     _softcap_bwd_kernel,
+    _softcap_ce_bwd_kernel,
+    _softcap_ce_fwd_kernel,
+    _softcap_fp32_bwd_kernel,
+    _softcap_fp32_fwd_kernel,
     _softcap_fwd_kernel,
+    softcap_cross_entropy,
     softcap_logits,
+    softcap_logits_fp32,
     supports_logit_softcap,
     warm_logit_softcap_kernels,
 )
+from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.head_transform import HeadTransform
 from tests.common.harness import gpu_test_main, record_check
@@ -190,6 +199,65 @@ def test_peak_memory_is_below_eager() -> None:
     assert peaks[1][1] <= peaks[0][1], f"reserved {peaks[1][1]} above {peaks[0][1]}"
 
 
+def test_softcap_fp32_and_cross_entropy_are_bit_identical() -> None:
+    patch_loss_utils_cross_entropy()
+    for kernel in (
+        _softcap_fp32_fwd_kernel,
+        _softcap_fp32_bwd_kernel,
+        _softcap_ce_fwd_kernel,
+        _softcap_ce_bwd_kernel,
+    ):
+        kernel.device_caches.clear()
+    warm_logit_softcap_kernels(torch.device("cuda"), (torch.float32, torch.bfloat16))
+    ce_warm = [_compiled_binaries(k) for k in (_softcap_ce_fwd_kernel, _softcap_ce_bwd_kernel)]
+
+    gen = torch.Generator(device="cuda").manual_seed(13)
+    for dtype in (torch.bfloat16, torch.float32):
+        raw_fp = (torch.randn((2, 19, 1025), generator=gen, device="cuda") * 35.0).to(dtype)
+        g_fp = torch.randn((2, 19, 1025), generator=gen, device="cuda", dtype=torch.float32)
+        xr = raw_fp.clone().requires_grad_(True)
+        yr = _LogitSoftcap.apply(xr.float(), 30.0)
+        yr.backward(g_fp)
+        xg = raw_fp.clone().requires_grad_(True)
+        yg = _LogitSoftcapFp32.apply(xg, 30.0) if dtype != torch.float32 else softcap_logits_fp32(xg, 30.0)
+        yg.backward(g_fp)
+        assert _differing(yg.detach(), yr.detach()) == 0, f"fp32_softcap fwd {dtype}"
+        assert _differing(xg.grad, xr.grad) == 0, f"fp32_softcap bwd {dtype}"
+
+        for shape in ((1, 16, 200058), (2, 9, 201024)):
+            vocab = 200058
+            raw0 = (torch.randn(shape, generator=gen, device="cuda") * 32.0).to(dtype)
+            labels = torch.randint(0, vocab, shape[:2], generator=gen, device="cuda")
+            labels[:, :3] = -100
+            padded = torch.nn.functional.pad(labels, (0, 1), value=-100)
+            shift_targets = padded[..., 1:].contiguous().view(-1)
+            for num_items in (None, 24, torch.tensor(24, device="cuda")):
+                for grad_scale in (1.0, 0.25):
+                    r_ref = raw0.clone().requires_grad_(True)
+                    sc_ref = _LogitSoftcap.apply(r_ref[..., :vocab].float(), 30.0)
+                    l_ref = ForCausalLMLoss(
+                        sc_ref,
+                        labels=None,
+                        shift_labels=shift_targets.view(shape[:2]),
+                        vocab_size=vocab,
+                        num_items_in_batch=num_items,
+                    )
+                    (l_ref * grad_scale).backward()
+
+                    r_got = raw0.clone().requires_grad_(True)
+                    s_got = r_got[..., :vocab].view(-1, vocab)
+                    l_got, acc_got = softcap_cross_entropy(
+                        s_got, shift_targets, 30.0, num_items_in_batch=num_items, return_token_accuracy=True
+                    )
+                    (l_got * grad_scale).backward()
+
+                    assert _differing(l_got.detach(), l_ref.detach()) == 0, f"ce loss {dtype} {shape} {num_items}"
+                    assert _differing(r_got.grad, r_ref.grad) == 0, f"ce dx {dtype} {shape} {num_items} {grad_scale}"
+                    assert acc_got is not None
+
+    assert [_compiled_binaries(k) for k in (_softcap_ce_fwd_kernel, _softcap_ce_bwd_kernel)] == ce_warm
+
+
 @gpu_test_main(exact_world_size=1, prefix="logit_softcap", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -205,6 +273,11 @@ def run(ctx) -> dict:
         checks, "inkling2_modules_and_head_transform_match_eager", test_inkling2_modules_and_head_transform_match_eager
     )
     record_check(checks, "peak_memory_is_below_eager", test_peak_memory_is_below_eager)
+    record_check(
+        checks,
+        "softcap_fp32_and_cross_entropy_are_bit_identical",
+        test_softcap_fp32_and_cross_entropy_are_bit_identical,
+    )
     return {"checks": checks}
 
 

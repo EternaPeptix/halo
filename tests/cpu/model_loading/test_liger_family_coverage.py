@@ -348,11 +348,12 @@ def _declared_head_attributes(spec, head_class_name: str) -> set[str]:
     """Specs resolve by class name, so a bare class of that name stands in for the native or remote head."""
     head_class = type(head_class_name, (), {})
     transform = resolve_head_transform_spec(head_class).transform(CONFIG_MAPPING[spec.model_types[0]]())
-    return {"logit_scale"} if transform.logit_scale is not None else set()
+    declared = {"logit_scale"} if transform.logit_scale is not None else set()
+    return declared | {"logit_softcap"} if transform.softcap is not None else declared
 
 
 def test_declared_heads_do_nothing_the_fused_loss_would_drop(subtests):
-    """The fused loss replaces both calls, so anything applied in between vanishes."""
+    """The fused loss replaces both calls, so anything applied in between vanishes unless the head transform restates it."""
     specs = [s for s in NATIVE_SPECS if s.causal_lm]
     assert specs, "no native Liger spec declares a causal LM head"
     for spec in specs:

@@ -43,10 +43,13 @@ def _eager_dyn(
 
 
 def check_bitwise_and_specials() -> None:
-    """Bit-identical outputs and gradients across post-conv scaling and dynamic 4-tap convolution."""
-    saved_post, saved_dyn = short_conv_ops.MIN_POST_CONV_ELEMENTS, short_conv_ops.MIN_DYN_CONV_ELEMENTS
+    """Bit-identical outputs and gradients across post-conv scaling, residual casts, and dynamic 4-tap convolution."""
+    saved_post = short_conv_ops.MIN_POST_CONV_ELEMENTS
+    saved_dyn = short_conv_ops.MIN_DYN_CONV_ELEMENTS
+    saved_res = short_conv_ops.MIN_RESIDUAL_CAST_ELEMENTS
     short_conv_ops.MIN_POST_CONV_ELEMENTS = 0
     short_conv_ops.MIN_DYN_CONV_ELEMENTS = 0
+    short_conv_ops.MIN_RESIDUAL_CAST_ELEMENTS = 0
     try:
         scale5 = math.sqrt(5)
         for out_dt in (torch.bfloat16, torch.float32):
@@ -60,6 +63,34 @@ def check_bitwise_and_specials() -> None:
             _same_bits(yf, ye, f"post_conv fwd {out_dt}")
             _same_bits(d_cf, d_ce, f"post_conv dc {out_dt}")
             _same_bits(d_rf, d_re, f"post_conv dr {out_dt}")
+
+        a0 = torch.randn(2, 37, 130, device=DEV, dtype=torch.bfloat16)
+        b0 = torch.randn(2, 37, 130, device=DEV, dtype=torch.bfloat16)
+        r0 = torch.randn(2, 37, 130, device=DEV, dtype=torch.float32)
+        dy_fp32 = torch.randn(2, 37, 130, device=DEV, dtype=torch.float32)
+        dy_bf16 = torch.randn(2, 37, 130, device=DEV, dtype=torch.bfloat16)
+        dy_bf16.view(torch.uint16)[0, 0, :4] = torch.tensor(
+            [0x8000, 0x7FC0, 0xFFC0, 0x7F80], dtype=torch.uint16, device=DEV
+        )
+        ae, be = a0.clone().requires_grad_(True), b0.clone().requires_grad_(True)
+        af, bf = a0.clone().requires_grad_(True), b0.clone().requires_grad_(True)
+        ye_add = ae.float() + be.float()
+        yf_add = short_conv_ops.residual_add_fp32(af, bf)
+        _same_bits(yf_add, ye_add, "res_add_fp32 fwd")
+        dae, dbe = torch.autograd.grad(ye_add, (ae, be), dy_fp32)
+        daf, dbf = torch.autograd.grad(yf_add, (af, bf), dy_fp32)
+        _same_bits(daf, dae, "res_add_fp32 da")
+        _same_bits(dbf, dbe, "res_add_fp32 db")
+
+        re_t, xe_t = r0.clone().requires_grad_(True), a0.clone().requires_grad_(True)
+        rf_t, xf_t = r0.clone().requires_grad_(True), a0.clone().requires_grad_(True)
+        ye_cast = (re_t + xe_t).to(torch.bfloat16)
+        yf_cast = short_conv_ops.residual_add_to_dtype(rf_t, xf_t, torch.bfloat16)
+        _same_bits(yf_cast, ye_cast, "res_add_to_dtype fwd")
+        dre, dxe = torch.autograd.grad(ye_cast, (re_t, xe_t), dy_bf16)
+        drf, dxf = torch.autograd.grad(yf_cast, (rf_t, xf_t), dy_bf16)
+        _same_bits(drf, dre, "res_add_to_dtype dr")
+        _same_bits(dxf, dxe, "res_add_to_dtype dx")
 
         nan_bits = torch.tensor([0x7FC01234, 0xFFC00001], dtype=torch.uint32, device=DEV).view(torch.float32)
         gen = torch.Generator(device=DEV).manual_seed(11)
@@ -92,6 +123,7 @@ def check_bitwise_and_specials() -> None:
     finally:
         short_conv_ops.MIN_POST_CONV_ELEMENTS = saved_post
         short_conv_ops.MIN_DYN_CONV_ELEMENTS = saved_dyn
+        short_conv_ops.MIN_RESIDUAL_CAST_ELEMENTS = saved_res
 
 
 def check_module_parity() -> None:
@@ -141,9 +173,12 @@ def check_module_parity() -> None:
 
 def check_warmup_threshold_and_guards() -> None:
     """Warmup compiles 0 mid-run binaries; thresholds gate small inputs; torch.compile runs eager."""
-    saved_post, saved_dyn = short_conv_ops.MIN_POST_CONV_ELEMENTS, short_conv_ops.MIN_DYN_CONV_ELEMENTS
+    saved_post = short_conv_ops.MIN_POST_CONV_ELEMENTS
+    saved_dyn = short_conv_ops.MIN_DYN_CONV_ELEMENTS
+    saved_res = short_conv_ops.MIN_RESIDUAL_CAST_ELEMENTS
     short_conv_ops.MIN_POST_CONV_ELEMENTS = 0
     short_conv_ops.MIN_DYN_CONV_ELEMENTS = 0
+    short_conv_ops.MIN_RESIDUAL_CAST_ELEMENTS = 0
     try:
         dev = torch.cuda.current_device()
         kernels = (
@@ -183,6 +218,7 @@ def check_warmup_threshold_and_guards() -> None:
     finally:
         short_conv_ops.MIN_POST_CONV_ELEMENTS = saved_post
         short_conv_ops.MIN_DYN_CONV_ELEMENTS = saved_dyn
+        short_conv_ops.MIN_RESIDUAL_CAST_ELEMENTS = saved_res
 
     assert not short_conv_ops.supports_dynamic_short_conv(
         torch.empty(1, 128, 1024, device=DEV, dtype=torch.bfloat16),

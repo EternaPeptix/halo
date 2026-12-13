@@ -3,20 +3,61 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.cuda import libdevice
+from triton.runtime.jit import JITFunction
 
 # Below 24 MiB (e.g. [1, 48, 1024, 128] bf16 = 12 MiB) PyTorch's native copy beats a Triton launch in wall time.
 _TRANSPOSE_MIN_BYTES = 24 * 1024 * 1024
 # Below 12M elements (e.g. [1, 48, 1024, 128] = 6.29M) PyTorch's pointwise sigmoid/mul/transpose matches launch cost.
 _SINK_MIN_ELEMENTS = 12 * 1024 * 1024
 _SINK_DTYPES = (torch.bfloat16, torch.float32)
+_I32_MAX = 2147483647
+_ck_cache: dict[tuple[Any, ...], Any] = {}
 
 
-@triton.jit(do_not_specialize=["B", "A", "C", "D"])
+def _int_spec(v: int) -> tuple[bool, bool]:
+    return (v > _I32_MAX or v < -2147483648, (v & 15) == 0)
+
+
+def _ptr_spec(t: torch.Tensor) -> tuple[torch.dtype, bool]:
+    return (t.dtype, (t.data_ptr() & 15) == 0)
+
+
+def _launch_cached(
+    kernel: Any,
+    tag: str,
+    key_extra: tuple[Any, ...],
+    grid: tuple[int, int, int],
+    tensors: tuple[torch.Tensor, ...],
+    all_args: tuple[Any, ...],
+    **options: Any,
+) -> None:
+    use_ck = isinstance(kernel, JITFunction) and all(type(t) is torch.Tensor and t.is_cuda for t in tensors)
+    if use_ck:
+        dev = tensors[0].device
+        dev_idx = torch.cuda.current_device() if dev.index is None else dev.index
+        dev_caches = kernel.device_caches.get(dev_idx)
+        if not dev_caches or not dev_caches[0]:
+            for key in [k for k in _ck_cache if k[0] == tag]:
+                del _ck_cache[key]
+        ck_key = (tag, dev_idx, *(_ptr_spec(t) for t in tensors), *key_extra)
+        ck = _ck_cache.get(ck_key)
+        if ck is not None:
+            ck[grid](*all_args)
+            return
+    grid_arg = (grid[0],) if grid[1] == 1 and grid[2] == 1 else (grid[0], grid[1])
+    ck = kernel[grid_arg](*all_args, **options)
+    if use_ck and ck is not None and callable(getattr(ck, "__getitem__", None)):
+        _ck_cache[ck_key] = ck
+
+
+@triton.jit(do_not_specialize=["B", "A", "C", "D"], do_not_specialize_on_alignment=["B", "A", "C"])
 def _t12_2d_kernel(
     src_ptr,
     dst_ptr,
@@ -78,14 +119,40 @@ def _transpose_middle_axes_raw(x_view: torch.Tensor) -> torch.Tensor:
     if d_pack <= 64:
         bc, ba = 16, 16
         bd = max(1, triton.next_power_of_2(d_pack))
-        grid = (b_dim * triton.cdiv(c_dim, bc) * triton.cdiv(a_dim, ba), 1)
-        _t12_2d_kernel[grid](
-            src_p, dst_p, b_dim, a_dim, c_dim, d_pack, BLOCK_C=bc, BLOCK_A=ba, BLOCK_D=bd, num_warps=8
+        grid = (b_dim * triton.cdiv(c_dim, bc) * triton.cdiv(a_dim, ba), 1, 1)
+        _launch_cached(
+            _t12_2d_kernel,
+            "t12_2d",
+            (_int_spec(b_dim), _int_spec(a_dim), _int_spec(c_dim), _int_spec(d_pack), bc, ba, bd),
+            grid,
+            (src_p, dst_p),
+            (src_p, dst_p, b_dim, a_dim, c_dim, d_pack, bc, ba, bd),
+            num_warps=8,
+        )
+    elif d_pack % 64 == 0:
+        bc, ba, bd = 8, 8, 64
+        grid = (b_dim * triton.cdiv(c_dim, bc) * triton.cdiv(a_dim, ba), d_pack // bd, 1)
+        _launch_cached(
+            _t12_2d_kernel,
+            "t12_2d",
+            (_int_spec(b_dim), _int_spec(a_dim), _int_spec(c_dim), _int_spec(d_pack), bc, ba, bd),
+            grid,
+            (src_p, dst_p),
+            (src_p, dst_p, b_dim, a_dim, c_dim, d_pack, bc, ba, bd),
+            num_warps=8,
         )
     else:
         bd = min(1024, triton.next_power_of_2(d_pack))
-        grid = (b_dim * a_dim * c_dim, triton.cdiv(d_pack, bd))
-        _t12_1d_kernel[grid](src_p, dst_p, b_dim, a_dim, c_dim, d_pack, BLOCK_D=bd, num_warps=4)
+        grid = (b_dim * a_dim * c_dim, triton.cdiv(d_pack, bd), 1)
+        _launch_cached(
+            _t12_1d_kernel,
+            "t12_1d",
+            (_int_spec(b_dim), _int_spec(a_dim), _int_spec(c_dim), _int_spec(d_pack), bd),
+            grid,
+            (src_p, dst_p),
+            (src_p, dst_p, b_dim, a_dim, c_dim, d_pack, bd),
+            num_warps=4,
+        )
     return dst
 
 
@@ -183,10 +250,10 @@ def _sink_fwd_kernel(
     mask_d = cols < D
     num_t = tl.cdiv(T, BLOCK_T)
     num_h = tl.cdiv(H, BLOCK_H)
-    bh_tiles = pid0 // num_t
-    t_tile = pid0 - bh_tiles * num_t
-    b = bh_tiles // num_h
-    h_tile = bh_tiles - b * num_h
+    bt_tiles = pid0 // num_h
+    h_tile = pid0 - bt_tiles * num_h
+    b = bt_tiles // num_t
+    t_tile = bt_tiles - b * num_t
 
     ht = tl.arange(0, BLOCK_H * BLOCK_T)
     h_idx = h_tile * BLOCK_H + (ht // BLOCK_T)
@@ -229,10 +296,10 @@ def _sink_bwd_kernel(
     mask_d = cols < D
     num_t = tl.cdiv(T, BLOCK_T)
     num_h = tl.cdiv(H, BLOCK_H)
-    bh_tiles = pid0 // num_t
-    t_tile = pid0 - bh_tiles * num_t
-    b = bh_tiles // num_h
-    h_tile = bh_tiles - b * num_h
+    bt_tiles = pid0 // num_h
+    h_tile = pid0 - bt_tiles * num_h
+    b = bt_tiles // num_t
+    t_tile = bt_tiles - b * num_t
 
     ht = tl.arange(0, BLOCK_H * BLOCK_T)
     h_idx = h_tile * BLOCK_H + (ht // BLOCK_T)
@@ -266,24 +333,26 @@ def _launch_sink_fwd(
     sh = 0 if sinks_sq.shape[1] == 1 else sinks_sq.stride(1)
     st = 0 if sinks_sq.shape[2] == 1 else sinks_sq.stride(2)
     bh, bt, bd = 8, 8, min(128, triton.next_power_of_2(d_dim))
-    grid = (b_dim * triton.cdiv(h_dim, bh) * triton.cdiv(t_dim, bt), triton.cdiv(d_dim, bd))
-    _sink_fwd_kernel[grid](
-        out_c,
-        lse_c,
-        sinks_sq,
-        dst,
-        share,
-        sb,
-        sh,
-        st,
-        b_dim,
-        h_dim,
-        t_dim,
-        d_dim,
-        need_share=need_share,
-        BLOCK_H=bh,
-        BLOCK_T=bt,
-        BLOCK_D=bd,
+    grid = (b_dim * triton.cdiv(h_dim, bh) * triton.cdiv(t_dim, bt), triton.cdiv(d_dim, bd), 1)
+    _launch_cached(
+        _sink_fwd_kernel,
+        "sink_fwd",
+        (
+            _int_spec(sb),
+            _int_spec(sh),
+            _int_spec(st),
+            _int_spec(b_dim),
+            _int_spec(h_dim),
+            _int_spec(t_dim),
+            _int_spec(d_dim),
+            need_share,
+            bh,
+            bt,
+            bd,
+        ),
+        grid,
+        (out_c, lse_c, sinks_sq, dst, share),
+        (out_c, lse_c, sinks_sq, dst, share, sb, sh, st, b_dim, h_dim, t_dim, d_dim, need_share, bh, bt, bd),
         enable_fp_fusion=False,
         num_warps=8,
     )
@@ -310,11 +379,17 @@ class _SinkApply(torch.autograd.Function):
         d_out = torch.empty_like(out)
         prod = torch.empty((b_dim, h_dim, t_dim, d_dim), device=out.device, dtype=torch.float32)
         bh, bt, bd = 8, 8, min(128, triton.next_power_of_2(d_dim))
-        grid = (b_dim * triton.cdiv(h_dim, bh) * triton.cdiv(t_dim, bt), triton.cdiv(d_dim, bd))
-        _sink_bwd_kernel[grid](
-            go_c, out, share, d_out, prod, b_dim, h_dim, t_dim, d_dim,
-            BLOCK_H=bh, BLOCK_T=bt, BLOCK_D=bd, enable_fp_fusion=False, num_warps=8,
-        )  # fmt: skip
+        grid = (b_dim * triton.cdiv(h_dim, bh) * triton.cdiv(t_dim, bt), triton.cdiv(d_dim, bd), 1)
+        _launch_cached(
+            _sink_bwd_kernel,
+            "sink_bwd",
+            (_int_spec(b_dim), _int_spec(h_dim), _int_spec(t_dim), _int_spec(d_dim), bh, bt, bd),
+            grid,
+            (go_c, out, share, d_out, prod),
+            (go_c, out, share, d_out, prod, b_dim, h_dim, t_dim, d_dim, bh, bt, bd),
+            enable_fp_fusion=False,
+            num_warps=8,
+        )
         d_share = prod.sum(-1)
         del prod
         d_diff = torch.ops.aten.sigmoid_backward(d_share, share)

@@ -4,17 +4,59 @@ the uncast inputs."""
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.cuda import libdevice
+from triton.runtime.jit import JITFunction
 
 BLOCK = 1024
 NUM_WARPS = 4
 _FLOATS = (torch.bfloat16, torch.float32)
-# Below 16M elements (e.g. [1, 1024, 6144] = 6.29M) PyTorch's small pointwise launches beat Triton launch overhead.
-MIN_SIGMOID_GATE_ELEMENTS = 16 * 1024 * 1024
+# Below 12M elements (e.g. [1, 1024, 6144] = 6.29M) PyTorch's small pointwise launches beat Triton launch overhead;
+# from 12M elements up ([1, 2048, 6144] = 12.58M and all >=4096 shapes) cached CompiledKernel dispatch wins cleanly.
+MIN_SIGMOID_GATE_ELEMENTS = 12 * 1024 * 1024
+_I32_MAX = 2147483647
+_ck_cache: dict[tuple[Any, ...], Any] = {}
+
+
+def _int_spec(v: int) -> tuple[bool, bool]:
+    return (v > _I32_MAX or v < -2147483648, (v & 15) == 0)
+
+
+def _ptr_spec(t: torch.Tensor) -> tuple[torch.dtype, bool]:
+    return (t.dtype, (t.data_ptr() & 15) == 0)
+
+
+def _launch_cached(
+    kernel: Any,
+    tag: str,
+    key_extra: tuple[Any, ...],
+    grid: tuple[int, int, int],
+    tensors: tuple[torch.Tensor, ...],
+    all_args: tuple[Any, ...],
+    **options: Any,
+) -> None:
+    use_ck = isinstance(kernel, JITFunction) and all(type(t) is torch.Tensor and t.is_cuda for t in tensors)
+    if use_ck:
+        dev = tensors[0].device
+        dev_idx = torch.cuda.current_device() if dev.index is None else dev.index
+        dev_caches = kernel.device_caches.get(dev_idx)
+        if not dev_caches or not dev_caches[0]:
+            for key in [k for k in _ck_cache if k[0] == tag]:
+                del _ck_cache[key]
+        ck_key = (tag, dev_idx, *(_ptr_spec(t) for t in tensors), *key_extra)
+        ck = _ck_cache.get(ck_key)
+        if ck is not None:
+            ck[grid](*all_args)
+            return
+    grid_arg = (grid[0],) if grid[1] == 1 and grid[2] == 1 else (grid[0], grid[1])
+    ck = kernel[grid_arg](*all_args, **options)
+    if use_ck and ck is not None and callable(getattr(ck, "__getitem__", None)):
+        _ck_cache[ck_key] = ck
 
 
 @triton.jit(do_not_specialize=["n_elts"])
@@ -55,8 +97,15 @@ def _gradient_buffer(shape: torch.Size, dtype: torch.dtype, device: torch.device
 def _launch_fwd(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     n_elts = x.numel()
-    _sigmoid_gate_fwd_kernel[(triton.cdiv(n_elts, BLOCK),)](
-        x, gate, out, n_elts, BLOCK=BLOCK, num_warps=NUM_WARPS, enable_fp_fusion=False
+    _launch_cached(
+        _sigmoid_gate_fwd_kernel,
+        "sg_fwd",
+        (_int_spec(n_elts),),
+        (triton.cdiv(n_elts, BLOCK), 1, 1),
+        (x, gate, out),
+        (x, gate, out, n_elts, BLOCK),
+        num_warps=NUM_WARPS,
+        enable_fp_fusion=False,
     )
     return out
 
@@ -78,10 +127,18 @@ class _SigmoidGate(torch.autograd.Function):
         dy = grad_out.contiguous()
         dx = _gradient_buffer(x.shape, x.dtype, x.device, need_x)
         dg = _gradient_buffer(gate.shape, gate.dtype, gate.device, need_gate)
-        _sigmoid_gate_bwd_kernel[(triton.cdiv(x.numel(), BLOCK),)](
-            dy, x, gate, dx, dg, x.numel(), int(need_x), int(need_gate),
-            BLOCK=BLOCK, num_warps=NUM_WARPS, enable_fp_fusion=False,
-        )  # fmt: skip
+        n_elts = x.numel()
+        nx_i, ng_i = int(need_x), int(need_gate)
+        _launch_cached(
+            _sigmoid_gate_bwd_kernel,
+            "sg_bwd",
+            (_int_spec(n_elts), _int_spec(nx_i), _int_spec(ng_i)),
+            (triton.cdiv(n_elts, BLOCK), 1, 1),
+            (dy, x, gate, dx, dg),
+            (dy, x, gate, dx, dg, n_elts, nx_i, ng_i, BLOCK),
+            num_warps=NUM_WARPS,
+            enable_fp_fusion=False,
+        )
         return dx if need_x else None, dg if need_gate else None
 
 

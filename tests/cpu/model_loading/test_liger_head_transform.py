@@ -2,6 +2,7 @@
 """Liger's fused loss trains the head transform each family declares on its ``HeadTransformSpec``, or refuses it.
 The kernel is Triton-only, so torch computes the same contraction here."""
 
+import inspect
 import types
 
 import pytest
@@ -10,12 +11,14 @@ from transformers import Cohere2Config, Cohere2ForCausalLM, NemotronHConfig, Nem
 from transformers.loss.loss_utils import ForCausalLMLoss
 from transformers.models.cohere2_moe import Cohere2MoeConfig, Cohere2MoeForCausalLM
 from transformers.models.glm4_moe_lite import Glm4MoeLiteConfig, Glm4MoeLiteForCausalLM
+from transformers.models.inkling2.modeling_inkling2 import Inkling2ForConditionalGeneration
 
 from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.head_transform import HeadTransform
+from tests.common.inkling2 import tiny_inkling2_config
 from tests.common.models import (
     TINY_ALTERNATING_SLIDING_CONFIG,
     TINY_COHERE2_MOE_CONFIG,
@@ -74,20 +77,76 @@ def test_fused_loss_trains_the_configured_logit_scale(family, monkeypatch):
     torch.testing.assert_close(unfused.loss, native.loss)
 
 
-def test_fused_loss_refuses_a_softcapped_head(monkeypatch):
-    model = _tiny_fused_model("glm4_moe_lite", monkeypatch, final_logit_softcapping=30.0)
-    input_ids, labels = _batch(model)
-    with pytest.raises(ValueError, match="fused_linear_cross_entropy: false"):
-        model(input_ids=input_ids, labels=labels)
-
-
-def test_fused_loss_refuses_a_vocabulary_cut(monkeypatch):
+def _transformed_head_matches_the_unfused_loss(monkeypatch, transform: HeadTransform) -> None:
+    """The family's native logits through ``transform`` and ``ForCausalLMLoss`` match the ``skip_logits=True`` loss."""
     model = _tiny_fused_model("glm4_moe_lite", monkeypatch)
-    truncating = types.SimpleNamespace(transform=lambda config: HeadTransform(vocab_size=config.vocab_size // 2))
-    monkeypatch.setattr(cross_entropy, "resolve_head_transform_spec", lambda model_class: truncating)
+    native_vocab = model.config.vocab_size
+    monkeypatch.setattr(
+        cross_entropy,
+        "resolve_head_transform_spec",
+        lambda model_class: types.SimpleNamespace(transform=lambda config: transform),
+    )
     input_ids, labels = _batch(model)
-    with pytest.raises(ValueError, match="fused_linear_cross_entropy: false"):
-        model(input_ids=input_ids, labels=labels)
+    kept = transform.vocab_size or native_vocab
+    labels = torch.where(labels == -100, labels, labels % kept)
+    with torch.no_grad():
+        native = type(model).forward(model, input_ids=input_ids).logits
+        capped = transform.scale_logits(native[..., :kept]).contiguous()
+        expected = ForCausalLMLoss(capped, labels, kept)
+        fused = model(input_ids=input_ids, labels=labels)
+    assert fused.logits is None, "the forward did not take the skip_logits path"
+    torch.testing.assert_close(fused.loss, expected)
+    uncut = ForCausalLMLoss(native, labels, native_vocab)
+    assert not torch.allclose(expected, uncut), "premise: the transform moves the loss"
+
+
+def test_fused_loss_scores_a_softcapped_head(monkeypatch):
+    _transformed_head_matches_the_unfused_loss(monkeypatch, HeadTransform(softcap=0.5))
+
+
+def test_fused_loss_scores_a_vocabulary_cut(monkeypatch):
+    _transformed_head_matches_the_unfused_loss(
+        monkeypatch, HeadTransform(vocab_size=TINY_GLM4_MOE_LITE_CONFIG["vocab_size"] // 2)
+    )
+
+
+def test_inkling2_fused_head_matches_stock_and_preserves_multimodal_signature():
+    torch.manual_seed(0)
+    cfg = tiny_inkling2_config()
+    cfg._attn_implementation = "eager"
+    cfg.text_config._attn_implementation = "eager"
+    reference = Inkling2ForConditionalGeneration(cfg).to(torch.bfloat16).train()
+    fused = Inkling2ForConditionalGeneration(cfg).to(torch.bfloat16).train()
+    fused.load_state_dict(reference.state_dict())
+    spec = next(s for s in LIGER_FAMILY_SPECS if "inkling2" in s.model_types)
+    assert spec.flce_default is True
+    apply_fused_modules_to_model(fused, spec, {"fused_linear_cross_entropy": True})
+
+    params = set(inspect.signature(fused.forward).parameters)
+    assert {"pixel_values", "image_grid_thw", "mm_encoder_outputs", "skip_logits"} <= params
+    assert "output_router_logits" not in params
+
+    vocab = cfg.text_config.unpadded_vocab_size
+    input_ids = torch.randint(3, vocab, (2, 12))
+    labels = input_ids.clone()
+    labels[:, :4] = -100
+
+    ref_out = reference(input_ids=input_ids, labels=labels, num_items_in_batch=14)
+    ref_out.loss.backward()
+    ref_grads = {n: p.grad.clone() for n, p in reference.named_parameters() if p.grad is not None}
+
+    got_out = fused(input_ids=input_ids, labels=labels, num_items_in_batch=14, return_token_accuracy=True)
+    assert got_out.logits is None and got_out.token_accuracy is not None
+    got_out.loss.backward()
+
+    assert torch.equal(got_out.loss.detach().view(torch.int32), ref_out.loss.detach().view(torch.int32))
+    for name, param in fused.named_parameters():
+        if param.grad is not None:
+            vtype = torch.int16 if param.grad.dtype == torch.bfloat16 else torch.int32
+            assert torch.equal(param.grad.view(vtype), ref_grads[name].view(vtype)), name
+
+    with pytest.raises(ValueError, match="use_token_scaling"):
+        fused(input_ids=input_ids, labels=labels, use_token_scaling=True)
 
 
 @pytest.mark.parametrize("packed", [False, True], ids=["plain", "packed"])

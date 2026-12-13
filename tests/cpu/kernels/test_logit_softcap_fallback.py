@@ -61,5 +61,55 @@ def test_inkling2_softcap_patch_runs_through_softcap_logits(monkeypatch):
     assert seen == [((1, 5, 19), 30.0), ((1, 5, 19), 30.0)]
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_softcap_logits_fp32_and_cross_entropy_cpu_fallback(dtype, monkeypatch):
+    def fail(*_args, **_kwargs):
+        raise AssertionError("CPU call reached CUDA kernel")
+
+    monkeypatch.setattr(logit_softcap._LogitSoftcapFp32, "apply", fail)
+    monkeypatch.setattr(logit_softcap._SoftcapCrossEntropy, "apply", fail)
+
+    x = (torch.randn(2, 6, 17) * 25.0).to(dtype).requires_grad_(True)
+    grad = torch.randn(2, 6, 17, dtype=torch.float32)
+    got_fp32 = HeadTransform(softcap=30.0).scale_logits(x, logits_dtype=torch.float32)
+    assert got_fp32.dtype == torch.float32
+    got_fp32.backward(grad)
+    got_dx = x.grad.clone()
+
+    x.grad = None
+    ref_fp32 = torch.tanh(x.float() / 30.0) * 30.0
+    ref_fp32.backward(grad)
+    vtype = _BITS[dtype]
+    assert torch.equal(got_fp32.detach().view(torch.int32), ref_fp32.detach().view(torch.int32))
+    assert torch.equal(got_dx.view(vtype), x.grad.view(vtype))
+
+    logits2d = (torch.randn(8, 13) * 20.0).to(dtype)
+    targets = torch.tensor([1, -100, 4, 2, -100, 0, 12, 7], dtype=torch.long)
+    for num_items in (None, 6, torch.tensor(6.0)):
+        x_ce = logits2d.clone().requires_grad_(True)
+        loss_got, acc_got = logit_softcap.softcap_cross_entropy(
+            x_ce, targets, 30.0, num_items_in_batch=num_items, return_token_accuracy=True
+        )
+        loss_got.backward()
+
+        x_ref = logits2d.clone().requires_grad_(True)
+        capped = torch.tanh(x_ref.float() / 30.0) * 30.0
+        red = "mean" if num_items is None else "sum"
+        loss_ref = torch.nn.functional.cross_entropy(capped, targets, ignore_index=-100, reduction=red)
+        if num_items is not None:
+            loss_ref = loss_ref / num_items
+        loss_ref.backward()
+
+        assert torch.equal(loss_got.detach().view(torch.int32), loss_ref.detach().view(torch.int32))
+        assert torch.equal(x_ce.grad.view(vtype), x_ref.grad.view(vtype))
+        assert acc_got is not None and 0.0 <= float(acc_got) <= 1.0
+
+    # All-ignored targets never produce NaN token_accuracy.
+    _, empty_acc = logit_softcap.softcap_cross_entropy(
+        logits2d, torch.full((8,), -100, dtype=torch.long), 30.0, num_items_in_batch=4, return_token_accuracy=True
+    )
+    assert empty_acc is not None and float(empty_acc) == 0.0
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

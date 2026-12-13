@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
-from halo.kernels.logit_softcap import softcap_logits
+from halo.kernels.logit_softcap import softcap_logits, softcap_logits_fp32
 from halo.models.introspection.config_access import get_config_field, text_config
 from halo.models.introspection.model_classes import transformers_model_class
 from halo.models.introspection.module_tree import hidden_state_backbone, module_path
@@ -35,17 +35,21 @@ class HeadTransform:
             return weight, bias
         return weight[: self.vocab_size], None if bias is None else bias[: self.vocab_size]
 
-    def project(self, head: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
-        """Logits of ``hidden``."""
+    def project(self, head: nn.Module, hidden: torch.Tensor, logits_dtype: torch.dtype | None = None) -> torch.Tensor:
+        """Logits of ``hidden``, cast to ``logits_dtype`` before the softcap when set."""
         logits = head(self.scale_hidden(hidden))
-        if self.vocab_size is not None:
+        if self.vocab_size is not None and logits.shape[-1] != self.vocab_size:
             logits = logits[..., : self.vocab_size]
-        return self.scale_logits(logits)
+        return self.scale_logits(logits, logits_dtype=logits_dtype)
 
-    def scale_logits(self, logits: torch.Tensor) -> torch.Tensor:
-        """The output embedding's ``logits`` through the logit scale, then the softcap."""
+    def scale_logits(self, logits: torch.Tensor, logits_dtype: torch.dtype | None = None) -> torch.Tensor:
+        """The output embedding's ``logits`` through the logit scale, optional ``logits_dtype`` cast, and softcap."""
         if self.logit_scale is not None:
             logits = logits * self.logit_scale
+        if logits_dtype == torch.float32 and self.softcap is not None:
+            return softcap_logits_fp32(logits, self.softcap)
+        if logits_dtype is not None:
+            logits = logits.to(logits_dtype)
         if self.softcap is not None:
             logits = softcap_logits(logits, self.softcap)
         return logits

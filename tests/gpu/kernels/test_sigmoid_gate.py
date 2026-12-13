@@ -163,6 +163,10 @@ def check_warmup_threshold_and_guards() -> None:
         torch.empty(1, 1024, 6144, device=DEV, dtype=torch.bfloat16),
     )
     assert sigmoid_gate.supports_sigmoid_gate(
+        torch.empty(1, 2048, 6144, device=DEV, dtype=torch.bfloat16),
+        torch.empty(1, 2048, 6144, device=DEV, dtype=torch.bfloat16),
+    )
+    assert sigmoid_gate.supports_sigmoid_gate(
         torch.empty(1, 4096, 6144, device=DEV, dtype=torch.bfloat16),
         torch.empty(1, 4096, 6144, device=DEV, dtype=torch.bfloat16),
     )

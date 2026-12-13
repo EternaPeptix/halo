@@ -183,7 +183,10 @@ def test_inkling2_modules_match_eager() -> None:
         ):
             xr = x0.clone().requires_grad_(True)
             # Run eager directly using upstream logic via supports=False monkeypatch.
-            with patch.object(l2_clip, "supports_l2_clip", return_value=False):
+            with (
+                patch.object(l2_clip, "supports_l2_clip", return_value=False),
+                patch.object(l2_clip, "supports_pos_scale", return_value=False),
+            ):
                 yr = mod(xr, *args)
                 yr.backward(g0)
             xr_grad = xr.grad.clone()
