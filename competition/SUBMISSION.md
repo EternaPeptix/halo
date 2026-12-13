@@ -11,7 +11,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Reference row (optimization tracks): inkling2-small-sft-lora-ep4
 - Best-use tracks: none
 - Team lead: @EternaPeptix
-- Branch of the public fork that holds the final code: opt/inkling-dequant
+- Branch of the public fork that holds the final code: opt/inkling-sft-step-time
 
 ## What changed and why
 
