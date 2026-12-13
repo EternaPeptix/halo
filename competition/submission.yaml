@@ -169,7 +169,7 @@ agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Antigravity", model: "gemini-4-carbon-high"}
   - {name: "Pi", model: "gemini-4-neon"}
   - {name: "Pi", model: "gemini-4-hydrogen"}
-notes: "Public HuggingFace datasets for ft-inkling: https://huggingface.co/datasets/jeweled/cobalt-sft-trajectories, https://huggingface.co/datasets/jeweled/cobalt-rl-envs, https://huggingface.co/datasets/jeweled/lean-rl-envs, https://huggingface.co/datasets/jeweled/cobalt-puzzlebox-rl-envs, https://huggingface.co/datasets/jeweled/kernel-rl-envs, https://huggingface.co/datasets/jeweled/quant-rl-envs, https://huggingface.co/datasets/jeweled/decompile-rl-envs, https://huggingface.co/datasets/jeweled/web3audit-rl-envs, https://huggingface.co/datasets/jeweled/cryptography-rl-envs, https://huggingface.co/datasets/jeweled/hardware-rl-envs, https://huggingface.co/datasets/jeweled/finance-rl-envs"           # free form: anything else the judges should know
+notes: "Public HuggingFace datasets for ft-inkling: https://huggingface.co/datasets/jeweled/cobalt-sft-trajectories, https://huggingface.co/datasets/jeweled/cobalt-rl-envs, https://huggingface.co/datasets/jeweled/lean-rl-envs, https://huggingface.co/datasets/jeweled/cobalt-puzzlebox-rl-envs, https://huggingface.co/datasets/jeweled/kernel-rl-envs, https://huggingface.co/datasets/jeweled/quant-rl-envs, https://huggingface.co/datasets/jeweled/decompile-rl-envs, https://huggingface.co/datasets/jeweled/web3audit-rl-envs, https://huggingface.co/datasets/jeweled/cryptography-rl-envs, https://huggingface.co/datasets/jeweled/hardware-rl-envs, https://huggingface.co/datasets/jeweled/finance-rl-envs. Upstream works and datasets used: Marin (https://github.com/marin-community/marin), Common Pile / ethical open-license pretraining corpora (https://github.com/r-three/common-pile, https://huggingface.co/common-pile), Pre-training Index (https://eliebak.com/pretraining-index#sources), RL Trajectory Audit (https://kokolerk.github.io/blog/rl-trajectory-audit/), Formal Papers / Formal Conjectures / symmetric-q-stability-lean / openai/math (https://github.com/google-deepmind/formal-papers, https://github.com/google-deepmind/formal-conjectures, https://github.com/google-research/symmetric-q-stability-lean, https://github.com/openai/math), Cerebellum kernel-optimization / KernelBench / FastKernels (https://github.com/Cerebellum-Labs-AI/kernel-optimization, https://github.com/ScalingIntelligence/KernelBench, https://arxiv.org/abs/2605.23215), and Rosetta (https://huggingface.co/datasets/rexion-ai/rosetta-datasets, https://github.com/HACKE-RC/rosetta)."           # free form: anything else the judges should know
 limitations: ""     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
@@ -186,3 +186,27 @@ extra:              # for example {model: "openai/gpt-oss-20b", reference_row: "
   dataset_cryptography_rl_envs: "https://huggingface.co/datasets/jeweled/cryptography-rl-envs"
   dataset_hardware_rl_envs: "https://huggingface.co/datasets/jeweled/hardware-rl-envs"
   dataset_finance_rl_envs: "https://huggingface.co/datasets/jeweled/finance-rl-envs"
+  upstream_marin: "https://github.com/marin-community/marin"
+  upstream_marin_hf: "https://huggingface.co/marin-community"
+  upstream_marin_datasets: "https://huggingface.co/datasets/marin-community/ar5iv-no-problem-markdown, https://huggingface.co/datasets/marin-community/stackexchange-markdown, https://huggingface.co/datasets/marin-community/wikipedia-markdown, https://huggingface.co/datasets/marin-community/swe-rebench-v2-CodeWorldModeling"
+  upstream_common_pile: "https://github.com/r-three/common-pile"
+  upstream_common_pile_hf: "https://huggingface.co/common-pile"
+  upstream_common_pile_comma: "https://huggingface.co/datasets/common-pile/comma_v0.1_training_dataset"
+  upstream_common_pile_datasets: "https://huggingface.co/datasets/common-pile/github_archive, https://huggingface.co/datasets/common-pile/libretexts, https://huggingface.co/datasets/common-pile/pressbooks, https://huggingface.co/datasets/common-pile/public_domain_review, https://huggingface.co/datasets/common-pile/project_gutenberg, https://huggingface.co/datasets/common-pile/uk_hansard, https://huggingface.co/datasets/common-pile/news, https://huggingface.co/datasets/common-pile/doab, https://huggingface.co/datasets/common-pile/usgpo"
+  upstream_pretrain_datasets: "https://huggingface.co/datasets/openbmb/Ultra-FineWeb, https://huggingface.co/datasets/HuggingFaceTB/finemath, https://huggingface.co/datasets/ragarwal/arxiv-markdown, https://huggingface.co/datasets/hasankursun/github-code-2025-language-split, https://huggingface.co/datasets/nick007x/github-code-2025, https://huggingface.co/datasets/OpenCoder-LLM/opc-fineweb-code-corpus, https://huggingface.co/datasets/HuggingFaceFW/finepdfs, https://huggingface.co/datasets/mlfoundations/dclm-baseline-1.0-parquet, https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-Specialized-v1, https://huggingface.co/datasets/nvidia/OpenCodeReasoning, https://huggingface.co/datasets/ChrisDing1105/unified-agent-trajectories, https://huggingface.co/datasets/Goedel-LM/Lean-workbook-proofs, https://huggingface.co/datasets/phanerozoic/Lean4-Mathlib, https://huggingface.co/datasets/avewright/proofwiki-math, https://huggingface.co/datasets/continuum-oss/ccrb, https://huggingface.co/datasets/mjbommar/linux-cve-dossiers, https://huggingface.co/datasets/LLM4Binary/decompile-bench, https://huggingface.co/datasets/LLM4Binary/decompile-ghidra-100k"
+  upstream_pretraining_index: "https://eliebak.com/pretraining-index#sources"
+  upstream_rl_trajectory_audit: "https://kokolerk.github.io/blog/rl-trajectory-audit/"
+  upstream_formal_papers: "https://github.com/google-deepmind/formal-papers"
+  upstream_formal_papers_2023: "https://github.com/google-deepmind/formal-papers-2023"
+  upstream_symmetric_q_stability_lean: "https://github.com/google-research/symmetric-q-stability-lean"
+  upstream_symmetric_q_stability_paper: "https://arxiv.org/abs/2612.11578"
+  upstream_formal_conjectures: "https://github.com/google-deepmind/formal-conjectures"
+  upstream_formal_conjectures_ai_review: "https://github.com/BoltonBailey/formal-conjectures-ai-review"
+  upstream_openai_math: "https://github.com/openai/math"
+  upstream_kernel_optimization: "https://github.com/Cerebellum-Labs-AI/kernel-optimization"
+  upstream_kernel_optimization_post: "https://www.cerebellumlabs.ai/blog/post-training-kernel-model/"
+  upstream_kernelbench: "https://github.com/ScalingIntelligence/KernelBench"
+  upstream_fastkernels: "https://arxiv.org/abs/2605.23215"
+  upstream_rosetta_datasets: "https://huggingface.co/datasets/rexion-ai/rosetta-datasets"
+  upstream_rosetta_repo: "https://github.com/HACKE-RC/rosetta"
+  upstream_rosetta_paper: "https://arxiv.org/abs/2612.12500"
