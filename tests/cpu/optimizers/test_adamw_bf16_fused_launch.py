@@ -6,6 +6,7 @@ import collections
 import math
 import re
 import types
+import weakref
 
 import pytest
 import torch
@@ -13,7 +14,7 @@ import torch.nn as nn
 import triton
 from triton.backends.compiler import BaseBackend, GPUTarget
 from triton.compiler import ASTSource
-from triton.runtime.jit import create_function_from_signature, native_specialize_impl
+from triton.runtime.jit import JITFunction, create_function_from_signature, native_specialize_impl
 
 from halo.optimizers import adamw_bf16
 from halo.optimizers.adamw_bf16 import (
@@ -72,6 +73,171 @@ import os
 os.environ["TRITON_INTERPRET"] = "1"
 from tests.common.adamw_bf16_reference import first_step_eager_mismatches
 print({_FIRST_STEP_MARKER!r} + "|".join(first_step_eager_mismatches()))
+"""
+_CACHED_PLAN_MARKER = "ADAMW_CACHED_PLAN_MISMATCHES:"
+_CACHED_PLAN_PROBE = f"""
+import copy
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+import torch.nn as nn
+from halo.optimizers import adamw_bf16
+from halo.optimizers.adamw_bf16 import AdamWBF16
+from tests.common.adamw_bf16_reference import PerParameterAdamWBF16
+
+
+class CudaParameter(nn.Parameter):
+    @property
+    def is_cuda(self):
+        return True
+
+
+torch.Tensor.pin_memory = lambda self: self
+adamw_bf16._tensors_per_launch = lambda device: adamw_bf16._MAX_TENSORS_PER_LAUNCH
+
+
+def build_pair():
+    gen = torch.Generator().manual_seed(42)
+    specs = [
+        ((64,), torch.bfloat16, 0),
+        ((128,), torch.bfloat16, 0),
+        ((33,), torch.bfloat16, 0),
+        ((0,), torch.bfloat16, 1),
+        ((96,), torch.bfloat16, 1),
+        ((17,), torch.float32, 0),
+        ((48,), torch.bfloat16, 1),
+    ]
+    inits = [(torch.randn(shape, generator=gen) * 0.02).to(dtype) for shape, dtype, _ in specs]
+    out = []
+    for cls in (AdamWBF16, PerParameterAdamWBF16):
+        params = [
+            CudaParameter(t.clone()) if t.dtype == torch.bfloat16 else nn.Parameter(t.clone())
+            for t in inits
+        ]
+        g0 = [i for i, (*_, g) in enumerate(specs) if g == 0]
+        g1 = [i for i, (*_, g) in enumerate(specs) if g == 1]
+        groups = [
+            {{"params": [params[i] for i in g0], "param_names": [f"p{{i}}" for i in g0], "weight_decay": 0.1}},
+            {{
+                "params": [params[i] for i in g1],
+                "param_names": [f"p{{i}}" for i in g1],
+                "weight_decay": 0.0,
+                "lr": 3e-3,
+            }},
+        ]
+        out.append((params, cls(groups, lr=1e-2)))
+    return out[0], out[1]
+
+
+def check_equal(pf, opt_f, po, opt_o, label, findings, *, version_delta=0):
+    for i, (a, b) in enumerate(zip(pf, po, strict=True)):
+        if not torch.equal(a.detach(), b.detach()):
+            findings.append(f"{{label}}: param[{{i}}] differs")
+        if a.dtype == torch.bfloat16 and a._version != b._version + version_delta:
+            findings.append(f"{{label}}: version[{{i}}] {{a._version}} != {{b._version + version_delta}}")
+        sa, sb = opt_f.state[a], opt_o.state[b]
+        if sa.get("step") != sb.get("step"):
+            findings.append(f"{{label}}: step[{{i}}] {{sa.get('step')}} != {{sb.get('step')}}")
+        for k in ("exp_avg", "exp_avg_sq"):
+            if not torch.equal(sa[k], sb[k]):
+                findings.append(f"{{label}}: {{k}}[{{i}}] differs")
+
+
+def assign_grads(pf, po, seed, *, keep_prev=False, unaligned=False, drop_last=False):
+    gen = torch.Generator().manual_seed(seed)
+    held = [p.grad for p in pf] if keep_prev else []
+    for i, (a, b) in enumerate(zip(pf, po, strict=True)):
+        if drop_last and i == len(pf) - 1:
+            a.grad = None
+            b.grad = None
+            continue
+        n = a.numel()
+        if unaligned and n > 0 and a.dtype == torch.bfloat16:
+            buf_a = torch.randn(n + 16, generator=gen).to(a.dtype)
+            buf_b = buf_a.clone()
+            a.grad = buf_a.narrow(0, 1, n)
+            b.grad = buf_b.narrow(0, 1, n)
+        else:
+            g = torch.randn(a.shape, generator=gen).to(a.dtype)
+            if a.grad is not None and not keep_prev and not unaligned and a.grad.shape == g.shape and a.grad.stride() == g.stride():
+                a.grad.copy_(g)
+                b.grad.copy_(g)
+            else:
+                a.grad = g.clone()
+                b.grad = g.clone()
+    del held
+
+
+findings = []
+(pf, opt_f), (po, opt_o) = build_pair()
+
+# Step 1: cold plan build with one None grad.
+assign_grads(pf, po, 101, drop_last=True)
+opt_f.step()
+opt_o.step()
+if opt_f._fused_plan is None:
+    findings.append("step 1 did not populate _fused_plan")
+plan_step1 = opt_f._fused_plan
+check_equal(pf, opt_f, po, opt_o, "step1_cold", findings)
+
+# Step 2: full-pointer cache hit + dynamic LR change.
+opt_f.param_groups[0]["lr"] = 7e-3
+opt_o.param_groups[0]["lr"] = 7e-3
+assign_grads(pf, po, 102, drop_last=True)
+opt_f.step()
+opt_o.step()
+if opt_f._fused_plan is not plan_step1:
+    findings.append("step 2 unexpectedly rebuilt _fused_plan on in-place grads")
+check_equal(pf, opt_f, po, opt_o, "step2_full_hit", findings)
+
+# Step 3: moving-grad-pointer cache hit + deferred grad_scale.
+assign_grads(pf, po, 103, keep_prev=True, drop_last=True)
+opt_f.defer_grad_scale(torch.tensor(0.37))
+opt_o.defer_grad_scale(torch.tensor(0.37))
+opt_f.step()
+opt_o.step()
+if opt_f._fused_plan is not plan_step1:
+    findings.append("step 3 rebuilt _fused_plan when only aligned grad pointers moved")
+check_equal(pf, opt_f, po, opt_o, "step3_grad_moved_hit", findings)
+
+# Step 4: grad alignment change -> invalidates cleanly before step increment and rebuilds.
+assign_grads(pf, po, 104, keep_prev=True, unaligned=True, drop_last=True)
+opt_f.step()
+opt_o.step()
+if opt_f._fused_plan is None or opt_f._fused_plan is plan_step1:
+    findings.append("step 4 did not rebuild _fused_plan on alignment flip")
+check_equal(pf, opt_f, po, opt_o, "step4_unaligned_rebuild", findings)
+
+# Step 5: device skip True + settle_step(True) rollback, then Step 6 normal step.
+for a in pf:
+    a.grad = None
+for b in po:
+    b.grad = None
+assign_grads(pf, po, 105)
+opt_f.skip_next_step_if(torch.tensor(True))
+opt_f.step()
+opt_f.settle_step(skipped=True)
+if opt_f._fused_plan is not None:
+    findings.append("settle_step(True) did not clear _fused_plan")
+check_equal(pf, opt_f, po, opt_o, "step5_skipped_settled", findings, version_delta=1)
+
+assign_grads(pf, po, 106)
+opt_f.step()
+opt_o.step()
+check_equal(pf, opt_f, po, opt_o, "step6_post_skip", findings, version_delta=1)
+
+# Step 7..8: load_state_dict with heterogeneous per-param steps, then cached hit on heterogeneous steps.
+opt_o.state[po[1]]["step"] += 5
+opt_f.load_state_dict(copy.deepcopy(opt_o.state_dict()))
+if opt_f._fused_plan is not None:
+    findings.append("load_state_dict did not clear _fused_plan")
+for s in (107, 108):
+    assign_grads(pf, po, s, keep_prev=True)
+    opt_f.step()
+    opt_o.step()
+    check_equal(pf, opt_f, po, opt_o, f"step_{{s}}_heterogeneous", findings, version_delta=1)
+
+print({_CACHED_PLAN_MARKER!r} + "|".join(findings))
 """
 _TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
 # Hopper, the two Blackwell capabilities the multi-tensor launch is gated to, and two Blackwell ones outside it.
@@ -581,6 +747,121 @@ def test_fused_first_step_lands_where_float64_adamw_does_interpreted():
 def test_fused_first_step_matches_the_eager_step_interpreted():
     """At beta2 0.99999, against the eager step, which takes 1 - beta from the float64 betas."""
     assert probe_findings(_FUSED_VS_EAGER_PROBE, _FIRST_STEP_MARKER) == []
+
+
+def test_cached_plan_matches_per_parameter_oracle_across_mutations_interpreted():
+    """Full-pointer hits, moving grad pointers, alignment flips, skip rollbacks, and heterogeneous resumed steps."""
+    assert probe_findings(_CACHED_PLAN_PROBE, _CACHED_PLAN_MARKER) == []
+
+
+def test_cached_plan_holds_no_strong_references_and_invalidates_on_mutations(monkeypatch, capability):
+    capability((10, 3))
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+
+    class _NoopKernel:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: None
+
+    monkeypatch.setattr(adamw_bf16, "_adam_bf16_sr_kernel", _NoopKernel())
+    params = [_CudaParameter(torch.zeros(64, dtype=torch.bfloat16)) for _ in range(4)]
+    optimizer = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], lr=1e-3)
+    for p in params:
+        p.grad = torch.ones_like(p)
+    optimizer.step()
+    plan1 = optimizer._fused_plan
+    assert plan1 is not None
+    optimizer.step()
+    assert optimizer._fused_plan is plan1
+
+    grad_ref = weakref.ref(params[0].grad)
+    optimizer.zero_grad(set_to_none=True)
+    assert grad_ref() is None, "_fused_plan kept a discarded gradient alive"
+
+    ea_ref = weakref.ref(optimizer.state[params[0]]["exp_avg"])
+    easq_ref = weakref.ref(optimizer.state[params[0]]["exp_avg_sq"])
+    optimizer.state.clear()
+    assert ea_ref() is None and easq_ref() is None, "_fused_plan kept cleared optimizer state alive"
+
+    # Rebuilding after state.clear() and p.data storage replacement refreshes the plan cleanly.
+    for p in params:
+        p.grad = torch.ones_like(p)
+    optimizer.step()
+    plan2 = optimizer._fused_plan
+    assert plan2 is not None and plan2 is not plan1
+    params[0].data = torch.zeros(64, dtype=torch.bfloat16)
+    params[0].grad = torch.ones_like(params[0])
+    optimizer.step()
+    assert optimizer._fused_plan is not None and optimizer._fused_plan is not plan2
+
+    extra = _CudaParameter(torch.zeros(64, dtype=torch.bfloat16))
+    optimizer.add_param_group({"params": [extra], "param_names": ["extra"], "weight_decay": 0.0})
+    assert optimizer._fused_plan is None
+
+
+def test_launch_kernel_caches_compiled_kernel_for_tensor_and_nn_parameter(monkeypatch):
+    """Both DTensor local shards (`torch.Tensor`) and plain `nn.Parameter`s populate and hit `_adam_ck_cache`."""
+    jit_calls: list[tuple] = []
+    direct_calls: list[tuple] = []
+
+    class _FakeCompiledKernel:
+        def __getitem__(self, grid):
+            def launch(*args):
+                direct_calls.append((grid, args))
+
+            return launch
+
+    fake_ck = _FakeCompiledKernel()
+
+    class _FakeJIT(JITFunction):
+        def __init__(self):
+            self.device_caches = {0: ({("key",): fake_ck},)}
+
+        def __getitem__(self, grid):
+            def run(*args, **kwargs):
+                jit_calls.append((grid, args, kwargs))
+                return fake_ck
+
+            return run
+
+    fake_jit = _FakeJIT()
+    monkeypatch.setattr(adamw_bf16, "_adam_bf16_sr_kernel", fake_jit)
+    monkeypatch.setattr(adamw_bf16, "_is_cuda_device", lambda dev: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    adamw_bf16._adam_ck_cache.clear()
+
+    try:
+        # 1. Plain `nn.Parameter` (non-DTensor CUDA param): launch 1 populates cache, launch 2 hits `ck[(grid, 1, 1)]`.
+        param = nn.Parameter(torch.zeros(64, dtype=torch.bfloat16))
+        upd_param = _update(param, 11)
+        index, hparams, num_programs = _launch_tables([upd_param])
+        _launch_fused([upd_param], index, hparams, num_programs, None, None, 1)
+        assert len(jit_calls) == 1 and len(direct_calls) == 0
+        assert len(adamw_bf16._adam_ck_cache) == 1
+
+        _launch_fused([upd_param], index, hparams, num_programs, None, None, 1)
+        assert len(jit_calls) == 1 and len(direct_calls) == 1
+        assert type(direct_calls[0][1][0]) is torch.Tensor
+        assert direct_calls[0][1][0].data_ptr() == param.data_ptr()
+
+        # 2. Plain `torch.Tensor` (DTensor._local_tensor shard) with identical specialization hits the same entry.
+        shard = torch.zeros(64, dtype=torch.bfloat16)
+        upd_shard = _update(shard, 22)
+        if upd_shard.divisible == upd_param.divisible:
+            _launch_fused([upd_shard], index, hparams, num_programs, None, None, 1)
+            assert len(jit_calls) == 1 and len(direct_calls) == 2
+
+        # 3. Custom Tensor subclass (`_CudaParameter`) is excluded from direct launch.
+        sub = _CudaParameter(torch.zeros(64, dtype=torch.bfloat16))
+        upd_sub = _update(sub, 33)
+        _launch_fused([upd_sub], index, hparams, num_programs, None, None, 1)
+        assert len(jit_calls) == 2 and len(direct_calls) == 2
+
+        # 4. Clearing Triton's `device_caches` invalidates `_adam_ck_cache` before the next launch.
+        fake_jit.device_caches[0] = ({},)
+        _launch_fused([upd_param], index, hparams, num_programs, None, None, 1)
+        assert len(jit_calls) == 3
+    finally:
+        adamw_bf16._adam_ck_cache.clear()
 
 
 if __name__ == "__main__":
