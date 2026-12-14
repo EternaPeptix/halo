@@ -1,0 +1,76 @@
+{
+  "base_fold": "2609ea24e71d87e00607af1cc7ae1a06358d6a60f6c5e45dfb7714fd165d42d4",
+  "base_model": "thinkingmachines/Inkling-2-Small",
+  "base_revision": "885d78bfca61a7e9a498e33cfa7ad35850533b8c",
+  "candidate": "5ea84d55a1a28d1492cd63e825238e3f097d050e1497a3dc1adfe303955f366c",
+  "common": {
+    "config_sha256": "e6b717e86cd5112839475f327934c9686c5249c81527a8aa92d6894d963a532c",
+    "lora_alpha": 32,
+    "r": 64
+  },
+  "effective_fold": "df5beea38fc1870965bb59cdd133ab1fd95ee3f16f40f99629e3ac0f852b6bff",
+  "format": "inkling-next-ep8-v1",
+  "load_order": [
+    "stock",
+    "common",
+    "replacement",
+    "native"
+  ],
+  "loop": {
+    "early_exit": false,
+    "end_exclusive": 36,
+    "passes": 4,
+    "positions": 120,
+    "source": "continue-d",
+    "start_inclusive": 12,
+    "step": 512
+  },
+  "name": "Inkling 2 Small Next",
+  "native": {
+    "config_sha256": "cac7dd884a9e88e9fe48bfa6c9a95f91f7a41358995e2304aa956b5237a20bb1",
+    "lora_alpha": 32,
+    "r": 16
+  },
+  "rank_count": 8,
+  "replacement_names": [
+    "model.layers.39.self_attn.o_proj.linear.weight",
+    "model.layers.40.self_attn.o_proj.linear.weight",
+    "model.layers.41.self_attn.o_proj.linear.weight",
+    "model.layers.43.self_attn.o_proj.linear.weight",
+    "model.layers.44.self_attn.o_proj.linear.weight",
+    "model.layers.45.self_attn.o_proj.linear.weight",
+    "model.layers.46.self_attn.o_proj.linear.weight",
+    "model.layers.47.self_attn.o_proj.linear.weight"
+  ],
+  "stock_index": "380049228e9932948bcb1e45b99834d2153fce4dc85df6d5eeeb74a92cbc0bb4",
+  "tokenizer": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+  "weights": [
+    {
+      "bytes": 9798803864,
+      "file": "native/adapter_model.safetensors",
+      "sha256": "7a5cf056c5131d0f07b16fd261ec6f300cc3e36c90536a59c0783cb7a4126947"
+    },
+    {
+      "bytes": 600910086,
+      "file": "common/adapter_model.safetensors",
+      "sha256": "45e81117b1bcef9e555e36d89d5eb6dd4bbb326d8afcc5f5f23c13ae75cb9bb2"
+    },
+    {
+      "asset": "ad57d399c79b753ea640222ab2201aee-wsp-parent.safetensors",
+      "bytes": 452985816,
+      "file": "wsp-parent.safetensors",
+      "names": [
+        "model.layers.39.self_attn.o_proj.linear.weight",
+        "model.layers.40.self_attn.o_proj.linear.weight",
+        "model.layers.41.self_attn.o_proj.linear.weight",
+        "model.layers.43.self_attn.o_proj.linear.weight",
+        "model.layers.44.self_attn.o_proj.linear.weight",
+        "model.layers.45.self_attn.o_proj.linear.weight",
+        "model.layers.46.self_attn.o_proj.linear.weight",
+        "model.layers.47.self_attn.o_proj.linear.weight"
+      ],
+      "payload": 452984832,
+      "sha256": "ad57d399c79b753ea640222ab2201aeeb9c70a8ae243cdf69f53dad0c8081ab5"
+    }
+  ]
+}
