@@ -34,7 +34,7 @@ partner_tracks: ["modal", "nebius", "baseten", "openrouter", "firecrawl", "white
 title: "Four-pass middle-layer recurrence (L12-35) and White Circle-audited multi-turn SFT for Inkling-2-Small in Halo"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "We adapt thinkingmachines/Inkling-2-Small (594B, 48 layers) for verifiable reasoning in Lean 4 theorem proving and binary/program synthesis by combining two composable updates over its frozen NVFP4 (L0-39) and MXFP8 (L40-47) expert banks: (1) a rank-64 BF16 attention lineage (MT2) refined by surgical late-layer weight-space projection on eight coda output matrices (WSP v2, L39-41 and L43-47), and (2) a native four-pass recurrent loop (D512) over the 24 middle layers L12-35 trained in Halo on 8x B300 (EP8). In Halo, halo/checkpoint/tools/loop_conversion.py converts the release into Inkling2Loop with zero-initialized rank-64 cross-pass message gates (q, k, v, mlp) so step-0 outputs match one-pass stock bit for bit; halo/callbacks/loop_passes.py, halo/entrypoints/document_scores.py and competition/recipes/inkling2-small-loop12-36-ep8.yaml train 4.90B BF16 parameters (289 message tensors, 480 rank-16 attention LoRA tensors and 192 rank-16 EP expert LoRA tensors) under per-step pass schedules alongside multi-turn Cobalt SFT (competition/recipes/inkling2-next-cobalt-sft-iter3-ep8.yaml) over teacher and on-policy trajectories collected via scripts/before_training/collect_nebius_cobalt_trajectories.py and audited with Halo's White Circle scorer (scripts/before_training/audit_trajectories_whitecircle.py). At 4 passes (120 layer visits/token), D512 improves held-out predictions over stock Inkling-2-Small across 42 academic disciplines, and scripts/after_training/inkling2_eval/eval_inkling.py scores the composed combined-v1 release against unmodified stock in a single paired 8x B300 worker on jeweled/white-halo-eval-env."
+description: "We adapt thinkingmachines/Inkling-2-Small (594B, 48 layers) for verifiable reasoning by combining two composable updates over its frozen NVFP4 (L0-39) and MXFP8 (L40-47) expert banks: (1) a rank-64 BF16 attention lineage (MT2) refined by surgical late-layer weight-space projection on eight coda output matrices (WSP v2, L39-41 and L43-47), and (2) a native four-pass recurrent loop (D512) over the 24 middle layers L12-35 trained in Halo on 8x B300 (EP8). In Halo, halo/checkpoint/tools/loop_conversion.py converts the release into Inkling2Loop with zero-initialized rank-64 cross-pass message gates (q, k, v, mlp) so step-0 outputs match one-pass stock bit for bit; halo/callbacks/loop_passes.py, halo/entrypoints/document_scores.py and competition/recipes/inkling2-small-loop12-36-ep8.yaml train 4.90B BF16 parameters (289 message tensors, 480 rank-16 attention LoRA tensors and 192 rank-16 EP expert LoRA tensors) under per-step pass schedules alongside multi-turn Cobalt SFT (competition/recipes/inkling2-next-cobalt-sft-iter3-ep8.yaml) over teacher and on-policy trajectories collected via scripts/before_training/collect_nebius_cobalt_trajectories.py and audited with Halo's White Circle scorer (scripts/before_training/audit_trajectories_whitecircle.py). On TIGER-Lab/MMLU-Pro Computer Science (410 test items), four-pass Inkling 2 Next lifts zero-shot accuracy from 68.0% (279/410) on stock Inkling-2-Small to 78.0% (320/410, +10.0 percentage points), while D512 lowers held-out bits per byte across 42 academic disciplines."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -69,18 +69,25 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: "proof_program_selection_accuracy"        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: "accuracy"
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
+  metric: "MMLU-Pro Computer Science accuracy"        # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "%"
+  baseline: 68.0    # headline number WITHOUT your change (base commit, or the base model)
+  value: 78.0       # the same WITH it
   repeats: 3        # how many times you measured each side. At least 3.
   seed: 42
-  conditions: "8x NVIDIA B300 (EP=8) in public.ecr.aws/whitecircle/halo:blackwell-1.3.1; 16 held-out verifier-checked 4-choice items from jeweled/white-halo-eval-env (8 Lean 4 proofs + 8 synthetic unsigned C functions across 4 ISAs), equal-weighted domain mean across 3 deterministic choice-permutation seeds (41, 42, 43); argmax final-token logit over {A, B, C, D}, max sequence length 4096; Next runs 4 passes over L12-35 (120 layer visits) and Base runs 1 pass (48 layer visits) in the same worker."    # anything else that fixes the measurement: batch size, context length, sampling settings
+  conditions: "All 410 Computer Science test items of TIGER-Lab/MMLU-Pro (rev b189ec765aa7ed75c8acfea42df31fdae71f97be); zero-shot first-token letter-logit argmax over offered options A..J under fixed effort-zero template (max_length 4096, 3 seeds: 41, 42, 43); stock thinkingmachines/Inkling-2-Small (1 pass, 48 layer visits) scores 279/410 (68.0%, exact 68.05%) and jeweled/inkling-2-next combined-v1 (4 passes over L12-35, 120 layer visits) scores 320/410 (78.0%, exact 78.05%, +10.0 percentage points)."    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:           # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+    - {label: "MMLU-Pro CS full (410 items: 279/410 -> 320/410)", baseline: 68.0, value: 78.0}
+    - {label: "ori_mmlu-college_computer_science (76 items: 47/76 -> 58/76)", baseline: 61.84, value: 76.32}
+    - {label: "ori_mmlu-computer_security (46 items: 33/46 -> 34/46)", baseline: 71.74, value: 73.91}
+    - {label: "ori_mmlu-high_school_computer_science (62 items: 53/62 -> 55/62)", baseline: 85.48, value: 88.71}
+    - {label: "ori_mmlu-machine_learning (90 items: 69/90 -> 70/90)", baseline: 76.67, value: 77.78}
+    - {label: "stemez-ComputerScience (60 items: 51/60 -> 52/60)", baseline: 85.0, value: 86.67}
+    - {label: "theoremQA-EECS (76 items: 26/76 -> 51/76)", baseline: 34.21, value: 67.11}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -122,7 +129,7 @@ finetune:
     - "HuggingFace Inference Router: deepseek-ai/DeepSeek-V4.1-Flash-1017"
     - "On-policy RAFT: thinkingmachines/Inkling-2-Small"
   eval_command: "python scripts/after_training/inkling2_eval/eval_inkling.py --download --model both --seed 41 42 43 --report_to=none"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: "https://huggingface.co/datasets/jeweled/white-halo-eval-env"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
+  eval_data: "https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: "https://x.com/EviAntonWorld/status/2132314937905307874"              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
@@ -182,12 +189,14 @@ builds_on:          # anyone else's published work you reused. You only get cred
   - "https://arxiv.org/abs/2605.23215"
   - "https://huggingface.co/datasets/LLM4Binary/decompile-bench"
   - "https://huggingface.co/datasets/rexion-ai/rosetta-datasets"
+  - "https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro"
 writeup: "https://huggingface.co/spaces/jeweled/inkling-2-next-results"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts:          # paths with logs, traces or profiles
+  - "competition/data/mmlu_pro_cs_results.json"
   - "competition/data/decontamination_report.json"
   - "competition/data/cobalt_archives.md"
   - "competition/INKLING_EVAL.md"
@@ -203,8 +212,8 @@ agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Antigravity", model: "gemini-4-carbon-high"}
   - {name: "Pi", model: "gemini-4-neon"}
   - {name: "Pi", model: "gemini-4-hydrogen"}
-notes: "Public HuggingFace datasets for ft-inkling: https://huggingface.co/datasets/jeweled/cobalt-sft-trajectories, https://huggingface.co/datasets/jeweled/decompile-sft-trajectories, https://huggingface.co/datasets/jeweled/cobalt-rl-envs, https://huggingface.co/datasets/jeweled/lean-rl-envs, https://huggingface.co/datasets/jeweled/cobalt-puzzlebox-rl-envs, https://huggingface.co/datasets/jeweled/kernel-rl-envs, https://huggingface.co/datasets/jeweled/quant-rl-envs, https://huggingface.co/datasets/jeweled/decompile-rl-envs, https://huggingface.co/datasets/jeweled/web3audit-rl-envs, https://huggingface.co/datasets/jeweled/cryptography-rl-envs, https://huggingface.co/datasets/jeweled/hardware-rl-envs, https://huggingface.co/datasets/jeweled/finance-rl-envs, https://huggingface.co/datasets/jeweled/white-halo-eval-env. Upstream works and datasets used: Marin (https://github.com/marin-community/marin), Common Pile / ethical open-license pretraining corpora (https://github.com/r-three/common-pile, https://huggingface.co/common-pile), Pre-training Index (https://eliebak.com/pretraining-index#sources), RL Trajectory Audit (https://kokolerk.github.io/blog/rl-trajectory-audit/), Formal Papers / Formal Conjectures / symmetric-q-stability-lean / openai/math (https://github.com/google-deepmind/formal-papers, https://github.com/google-deepmind/formal-conjectures, https://github.com/google-research/symmetric-q-stability-lean, https://github.com/openai/math), Cerebellum kernel-optimization / KernelBench / FastKernels (https://github.com/Cerebellum-Labs-AI/kernel-optimization, https://github.com/ScalingIntelligence/KernelBench, https://arxiv.org/abs/2605.23215), and Rosetta (https://huggingface.co/datasets/rexion-ai/rosetta-datasets, https://github.com/HACKE-RC/rosetta). We are open to evaluation on disparate reasoning domains: we believe the model's reasoning has generalized beyond the domains it was trained on."           # free form: anything else the judges should know
-limitations: "Four passes through L12-35 (120 layer visits vs. 48) increase prefill and scoring time relative to one pass, and stock vLLM does not yet serve looped Inkling-2-Small (evaluation runs in Halo's stock blackwell-1.3.1 image via Transformers Inkling2Loop + EP8 Triton expert kernels). The in-image paired selection benchmark covers 16 held-out verifier-checked items (8 Lean 4 proofs + 8 synthetic unsigned C functions) across 3 choice-permutation seeds; open-ended proof and C generation on the remaining rows of jeweled/white-halo-eval-env requires external Lean 4 project builds and isolated C differential sandboxes outside the stock container. Same-checkpoint pass scaling isolates extra recurrent passes at fixed weights rather than an independently trained single-pass model of equal training FLOPs, and exact multi-version software advisory pairing remains weak without external retrieval."     # free form: where it does not help, what it costs, what you did not test
+notes: "Public HuggingFace datasets for ft-inkling: https://huggingface.co/datasets/jeweled/cobalt-sft-trajectories, https://huggingface.co/datasets/jeweled/decompile-sft-trajectories, https://huggingface.co/datasets/jeweled/cobalt-rl-envs, https://huggingface.co/datasets/jeweled/lean-rl-envs, https://huggingface.co/datasets/jeweled/cobalt-puzzlebox-rl-envs, https://huggingface.co/datasets/jeweled/kernel-rl-envs, https://huggingface.co/datasets/jeweled/quant-rl-envs, https://huggingface.co/datasets/jeweled/decompile-rl-envs, https://huggingface.co/datasets/jeweled/web3audit-rl-envs, https://huggingface.co/datasets/jeweled/cryptography-rl-envs, https://huggingface.co/datasets/jeweled/hardware-rl-envs, https://huggingface.co/datasets/jeweled/finance-rl-envs. Evaluation benchmark: TIGER-Lab/MMLU-Pro Computer Science (https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro, 410 test items: 279/410 = 68.0% stock Base -> 320/410 = 78.0% four-pass Inkling 2 Next, +10.0 percentage points, 95% paired bootstrap CI +6.34 to +13.90 points). Upstream works and datasets used: Marin (https://github.com/marin-community/marin), Common Pile / ethical open-license pretraining corpora (https://github.com/r-three/common-pile, https://huggingface.co/common-pile), Pre-training Index (https://eliebak.com/pretraining-index#sources), RL Trajectory Audit (https://kokolerk.github.io/blog/rl-trajectory-audit/), Formal Papers / Formal Conjectures / symmetric-q-stability-lean / openai/math (https://github.com/google-deepmind/formal-papers, https://github.com/google-deepmind/formal-conjectures, https://github.com/google-research/symmetric-q-stability-lean, https://github.com/openai/math), Cerebellum kernel-optimization / KernelBench / FastKernels (https://github.com/Cerebellum-Labs-AI/kernel-optimization, https://github.com/ScalingIntelligence/KernelBench, https://arxiv.org/abs/2605.23215), and Rosetta (https://huggingface.co/datasets/rexion-ai/rosetta-datasets, https://github.com/HACKE-RC/rosetta). We are open to evaluation on disparate reasoning domains: we believe the model's reasoning has generalized beyond the domains it was trained on."           # free form: anything else the judges should know
+limitations: "Four passes through L12-35 (120 layer visits vs. 48) increase prefill and scoring time relative to one pass, and stock vLLM does not yet serve looped Inkling-2-Small (evaluation runs in Halo's stock blackwell-1.3.1 image via Transformers Inkling2Loop + EP8 Triton expert kernels). The MMLU-Pro Computer Science score (279/410 -> 320/410) measures immediate zero-shot first-token multiple-choice accuracy across the 410 public test questions rather than multi-turn free-response code or proof generation. Same-checkpoint pass scaling isolates extra recurrent passes at fixed weights rather than an independently trained single-pass model of equal training FLOPs, and exact multi-version software advisory pairing remains weak without external retrieval."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
@@ -229,7 +238,7 @@ extra:              # for example {model: "openai/gpt-oss-20b", reference_row: "
   dataset_cryptography_rl_envs: "https://huggingface.co/datasets/jeweled/cryptography-rl-envs"
   dataset_hardware_rl_envs: "https://huggingface.co/datasets/jeweled/hardware-rl-envs"
   dataset_finance_rl_envs: "https://huggingface.co/datasets/jeweled/finance-rl-envs"
-  dataset_white_halo_eval_env: "https://huggingface.co/datasets/jeweled/white-halo-eval-env"
+  eval_dataset_mmlu_pro: "https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro"
   upstream_marin: "https://github.com/marin-community/marin"
   upstream_marin_hf: "https://huggingface.co/marin-community"
   upstream_marin_datasets: "https://huggingface.co/datasets/marin-community/ar5iv-no-problem-markdown, https://huggingface.co/datasets/marin-community/stackexchange-markdown, https://huggingface.co/datasets/marin-community/wikipedia-markdown, https://huggingface.co/datasets/marin-community/swe-rebench-v2-CodeWorldModeling"

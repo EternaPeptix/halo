@@ -1,0 +1,145 @@
+{
+  "cs": {
+    "direct": {
+      "base": 279,
+      "base_only": 13,
+      "base_pct": 68.04878048780488,
+      "both": 266,
+      "both_valid": {
+        "base": 170,
+        "base_only": 1,
+        "base_pct": 88.08290155440415,
+        "both": 169,
+        "delta_pp": 1.0362694300518134,
+        "n": 193,
+        "neither": 20,
+        "next": 172,
+        "next_only": 3,
+        "next_pct": 89.11917098445596
+      },
+      "delta_pp": 10.0,
+      "diagnostics": {
+        "base": {
+          "mean_confidence": 0.8937400166590148,
+          "mean_mass": 0.4707968558277546,
+          "mean_nll_nats": 1.816658746198943,
+          "ties": 3,
+          "valid_tops": 193
+        },
+        "next": {
+          "mean_confidence": 0.8705704675326933,
+          "mean_mass": 0.8609191911008571,
+          "mean_nll_nats": 0.9327912272684129,
+          "ties": 2,
+          "valid_tops": 365
+        }
+      },
+      "interval_pp": [
+        6.341463414634147,
+        13.902439024390244
+      ],
+      "n": 410,
+      "neither": 77,
+      "next": 320,
+      "next_only": 54,
+      "next_pct": 78.04878048780488,
+      "p_two_sided": 4.4658346801823307e-07,
+      "source_detail": {
+        "ori_mmlu-college_computer_science": {
+          "base": 47,
+          "base_only": 3,
+          "base_pct": 61.8421052631579,
+          "both": 44,
+          "delta_pp": 14.473684210526315,
+          "n": 76,
+          "neither": 15,
+          "next": 58,
+          "next_only": 14,
+          "next_pct": 76.3157894736842
+        },
+        "ori_mmlu-computer_security": {
+          "base": 33,
+          "base_only": 1,
+          "base_pct": 71.73913043478261,
+          "both": 32,
+          "delta_pp": 2.1739130434782608,
+          "n": 46,
+          "neither": 11,
+          "next": 34,
+          "next_only": 2,
+          "next_pct": 73.91304347826087
+        },
+        "ori_mmlu-high_school_computer_science": {
+          "base": 53,
+          "base_only": 1,
+          "base_pct": 85.48387096774194,
+          "both": 52,
+          "delta_pp": 3.225806451612903,
+          "n": 62,
+          "neither": 6,
+          "next": 55,
+          "next_only": 3,
+          "next_pct": 88.70967741935483
+        },
+        "ori_mmlu-machine_learning": {
+          "base": 69,
+          "base_only": 3,
+          "base_pct": 76.66666666666667,
+          "both": 66,
+          "delta_pp": 1.1111111111111112,
+          "n": 90,
+          "neither": 17,
+          "next": 70,
+          "next_only": 4,
+          "next_pct": 77.77777777777777
+        },
+        "stemez-ComputerScience": {
+          "base": 51,
+          "base_only": 2,
+          "base_pct": 85.0,
+          "both": 49,
+          "delta_pp": 1.6666666666666667,
+          "n": 60,
+          "neither": 6,
+          "next": 52,
+          "next_only": 3,
+          "next_pct": 86.66666666666667
+        },
+        "theoremQA-EECS": {
+          "base": 26,
+          "base_only": 3,
+          "base_pct": 34.21052631578947,
+          "both": 23,
+          "delta_pp": 32.89473684210526,
+          "n": 76,
+          "neither": 22,
+          "next": 51,
+          "next_only": 28,
+          "next_pct": 67.10526315789474
+        }
+      },
+      "stem_weighted": {
+        "base_pct": 68.09290953545232,
+        "delta_pp": 9.90220048899755,
+        "n": 409,
+        "next_pct": 77.99511002444987
+      },
+      "unrestricted_top": {
+        "base": 170,
+        "base_only": 1,
+        "base_pct": 41.46341463414634,
+        "both": 169,
+        "delta_pp": 30.975609756097562,
+        "n": 410,
+        "neither": 112,
+        "next": 297,
+        "next_only": 128,
+        "next_pct": 72.4390243902439
+      }
+    },
+    "option_checks": {
+      "repeated": 0,
+      "repeated_gold": 0
+    }
+  }
+}
