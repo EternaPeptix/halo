@@ -12,7 +12,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Best-use tracks: modal, nebius
 - Team lead: @EternaPeptix
 - Branch of the public fork that holds the final code: opt/inkling-sft-step-time
-- Writeup: https://huggingface.co/spaces/WorldlyMatters/halo-opt-inkling-sft
+- Writeup: https://huggingface.co/spaces/jeweled/halo-opt-inkling-sft
 
 ## What changed and why
 
