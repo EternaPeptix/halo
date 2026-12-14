@@ -252,6 +252,7 @@ def main():
         "-m",
         "torch.distributed.run",
         "--standalone",
+        "--local-addr=127.0.0.1",
         "--nproc-per-node=8",
         str(HERE / "white_entry.py"),
         "--base",
@@ -286,6 +287,8 @@ def main():
             cmd.extend(["--pilot-seconds", str(args.pilot_seconds)])
     if not args.prepare_only:
         os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+        # On a single isolated node torchrun cannot depend on external hostname resolution.
+        os.environ.update(NCCL_SOCKET_IFNAME="lo", GLOO_SOCKET_IFNAME="lo", NCCL_IB_DISABLE="1")
         subprocess.run(cmd, check=True)
 
 
