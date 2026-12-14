@@ -9,7 +9,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: thinkingmachines/Inkling-2-Small
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): inkling2-small-sft-lora-ep4
-- Best-use tracks: none
+- Best-use tracks: modal, nebius
 - Team lead: @EternaPeptix
 - Branch of the public fork that holds the final code: opt/inkling-sft-step-time
 
