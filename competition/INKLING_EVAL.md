@@ -42,4 +42,4 @@ Each rank loads 48 packed experts per layer. The loader folds 280 parent project
 
 In paired mode, Next runs first. The same worker reads all 288 changed projections from stock, zeros the native tensors and checks their contents. Base visits 48 layers once. A hook fails if any cross-pass gate runs on Base. Both paths check the logits against an uncached forward at three positions. Every rank must agree on decisions and generated tokens.
 
-Run `python tests/cpu/inference/test_inkling_selection.py` to check answer isolation, batch padding, complete seed coverage and the tensor inventory without weights or GPUs.
+Run `python -m pytest -m cpu tests/cpu/inference/test_inkling_selection.py` to check answer isolation, batch padding, complete seed coverage and the tensor inventory without weights or GPUs.
